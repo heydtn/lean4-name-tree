@@ -1048,11 +1048,13 @@ where
     | [single] => renderTreeJson single indent
     | head :: tail => renderTreeJson head indent ++ ",\n" ++ renderJsonList tail indent
 
-/-- Parsed unified `<target>` expression (`<file>`, `<dir>`, `<file>:<symbol>[@<line>]`, or `<dotted.symbol>[@<line>]`). -/
+/-- Parsed unified `<target>` expression (`<file>`, `<dir>`, `<file>:<symbol>[#<local>][@<line>]`,
+    or `<dotted.symbol>[#<local>][@<line>]`). -/
 structure ParsedTarget where
   raw : String
   fileHint? : Option String
   symbol? : Option String
+  localBinder? : Option String
   lineHint? : Option Nat
   deriving Repr
 
@@ -1067,24 +1069,33 @@ def splitLineHint (text : String) : String × Option Nat :=
       | none => (text, none)
   | [] => (text, none)
 
+/-- Split optional `#<local>` binder suffix from `text`. -/
+def splitLocalBinder (text : String) : String × Option String :=
+  match text.splitOn "#" with
+  | [beforeHash, localPart] =>
+    if !beforeHash.isEmpty && !localPart.isEmpty then (beforeHash, some localPart)
+    else (text, none)
+  | _ => (text, none)
+
 /-- Parse a unified `<target>` string into `ParsedTarget`. -/
 def parseTarget (raw : String) : ParsedTarget :=
   let (withoutLine, lineHint?) := splitLineHint raw
-  match withoutLine.splitOn ":" with
+  let (beforeHash, localBinder?) := splitLocalBinder withoutLine
+  match beforeHash.splitOn ":" with
   | [filePart, symPart] =>
     if !filePart.isEmpty && !symPart.isEmpty then
-      { raw, fileHint? := some filePart, symbol? := some symPart, lineHint? }
+      { raw, fileHint? := some filePart, symbol? := some symPart, localBinder?, lineHint? }
     else
-      { raw, fileHint? := none, symbol? := some withoutLine, lineHint? }
+      { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint? }
   | _ =>
-    if withoutLine.endsWith ".lean" || withoutLine.endsWith "/" || withoutLine.contains '/' then
+    if beforeHash.endsWith ".lean" || beforeHash.endsWith "/" || beforeHash.contains '/' then
       let cleaned :=
-        if withoutLine.length > 1 && withoutLine.endsWith "/" then
-          String.ofList (withoutLine.toList.take (withoutLine.length - 1))
-        else withoutLine
-      { raw, fileHint? := some cleaned, symbol? := none, lineHint? }
+        if beforeHash.length > 1 && beforeHash.endsWith "/" then
+          String.ofList (beforeHash.toList.take (beforeHash.length - 1))
+        else beforeHash
+      { raw, fileHint? := some cleaned, symbol? := none, localBinder?, lineHint? }
     else
-      { raw, fileHint? := none, symbol? := some withoutLine, lineHint? }
+      { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint? }
 
 /-- Selector matching: filter `node` to the subtree(s) addressed by `selector`. -/
 def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
@@ -1181,16 +1192,38 @@ def findGlobalCandidatesInIleans (ileans : Array LoadedModuleIlean)
             else inner
           | _, _ => inner
 
-/-- Resolve a `ParsedTarget` against `ileans` without silent ambiguity. -/
+/-- Resolve a `ParsedTarget` against `ileans` without silent ambiguity:
+    - `<file.lean>` → `.fileModule`
+    - `<decl>` (`.` hierarchy) → `.globalDecl` (type, def, theorem, field, ctor, `where`-helper)
+    - `<decl>#<local>[@<line>]` → `.localBinder` strictly inside `<decl>` -/
 def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTarget) :
     IO (Except String ResolvedTarget) := do
-  match target.fileHint?, target.symbol? with
-  | some filePath, none =>
+  match target.fileHint?, target.symbol?, target.localBinder? with
+  | some filePath, none, none =>
     if filePath.endsWith ".lean" then
       return .ok (.fileModule filePath (filePathToModuleName filePath))
     else
       return .error s!"Target `{target.raw}` is a directory; specify a `.lean` file or symbol."
-  | fileHint?, some symbol =>
+  | fileHint?, some parentSym, some localName =>
+    let parentHits := findGlobalCandidatesInIleans ileans fileHint? parentSym
+    if hP : parentHits.size = 1 then
+      let (src, _, parentFull, _, _) := parentHits[0]'(by omega)
+      let declEntry? := ileans.find? fun e => e.sourcePath == src
+      let (sLine, eLine) :=
+        match declEntry? with
+        | some e =>
+          match e.ilean.decls.get? parentFull with
+          | some dr => (dr.range.start.line + 1, dr.range.end.line + 1)
+          | none => (1, 100000)
+        | none => (1, 100000)
+      return .ok (.localBinder src (filePathToModuleName src) sLine eLine localName target.lineHint?)
+    else if parentHits.size > 1 then
+      let listing := String.intercalate "\n  " (parentHits.toList.map fun (src, _, full, _, ln) =>
+        s!"{full} ({src}:{ln}) -> use `{src}:{full}#{localName}`")
+      return .error s!"Ambiguous parent `{parentSym}` for `{target.raw}`; matches:\n  {listing}"
+    else
+      return .error s!"Could not resolve parent declaration `{parentSym}` for `{target.raw}`."
+  | fileHint?, some symbol, none =>
     let globalHits := findGlobalCandidatesInIleans ileans fileHint? symbol
     if h1 : globalHits.size = 1 then
       let (src, modStr, fullConst, shortName, _) := globalHits[0]'(by omega)
@@ -1200,31 +1233,8 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
         s!"{full} ({src}:{ln}) -> use `{src}:{full}`")
       return .error s!"Ambiguous target `{target.raw}`; matches:\n  {listing}"
     else
-      match (symbol.splitOn ".").reverse with
-      | localName :: revParent =>
-        if revParent.isEmpty then
-          return .error s!"Could not resolve target `{target.raw}` in workspace `.ilean`s."
-        let parentSym := String.intercalate "." revParent.reverse
-        let parentHits := findGlobalCandidatesInIleans ileans fileHint? parentSym
-        if hP : parentHits.size = 1 then
-          let (src, modStr, parentFull, _, _) := parentHits[0]'(by omega)
-          let declEntry? := ileans.find? fun e => e.sourcePath == src
-          let (sLine, eLine) :=
-            match declEntry? with
-            | some e =>
-              match e.ilean.decls.get? parentFull with
-              | some dr => (dr.range.start.line + 1, dr.range.end.line + 1)
-              | none => (1, 100000)
-            | none => (1, 100000)
-          return .ok (.localBinder src (filePathToModuleName src) sLine eLine localName target.lineHint?)
-        else if parentHits.size > 1 then
-          let listing := String.intercalate "\n  " (parentHits.toList.map fun (src, _, full, _, ln) =>
-            s!"{full} ({src}:{ln}) -> use `{src}:{full}.{localName}`")
-          return .error s!"Ambiguous parent `{parentSym}` for `{target.raw}`; matches:\n  {listing}"
-        else
-          return .error s!"Could not resolve target `{target.raw}` in workspace `.ilean`s."
-      | [] => return .error s!"Empty target `{target.raw}`."
-  | none, none => return .error s!"Empty target `{target.raw}`."
+      return .error s!"Could not resolve global target `{target.raw}` (for local parameters/variables, use `<decl>#<local>`)."
+  | _, _, _ => return .error s!"Invalid target `{target.raw}`."
 
 /-- Parsed CLI command for `name-tree`. -/
 inductive CommandLineCommand where
@@ -1334,7 +1344,12 @@ def executeListCommand (rawTarget : String) (jsonOutput : Bool) : IO UInt32 := d
     let imports := moduleNames.map fun m => ({ module := m, importAll := true } : Import)
     let environment ← importModules imports {} (loadExts := false) (level := .private)
     let fullTree ← materializeTree environment (collectInstanceNames environment) entry
-    let trees := match selector? with | none => [fullTree] | some sel => selectTreeNodes sel fullTree
+    let effectiveSelector? :=
+      match selector?, parsed.localBinder? with
+      | some sel, some loc => some s!"{sel}.{loc}"
+      | some sel, none => some sel
+      | none, _ => none
+    let trees := match effectiveSelector? with | none => [fullTree] | some sel => selectTreeNodes sel fullTree
     if trees.isEmpty then
       IO.eprintln s!"[name-tree] No items matched `{rawTarget}`"
       return 1
@@ -1405,15 +1420,22 @@ def planSingleRename (ws : WorkspaceIleans) (rawTarget newName : String) :
     let plans ← collectModuleImportPlans ws.modules oldModName.toString newModName
     return .ok (plans, some (oldFilePath, newFilePath))
 
-/-- Parse `<target>\t<new_name>` batch lines (ignoring empty lines and `#` comments). -/
+/-- Parse space-separated `<target> <new_name>` batch entries delimited by `,` or newline
+    (ignoring blank entries and `#` comment lines). -/
 def parseBatchRenameLines (text : String) : Except String (Array (String × String)) :=
   (text.splitOn "\n").foldl (init := .ok #[]) fun acc rawLine => do
-    let pairs ← acc
-    let trimmed := rawLine.trimAscii.toString
-    if trimmed.isEmpty || trimmed.startsWith "#" then return pairs
-    match trimmed.splitOn "\t" with
-    | [target, newName] => return pairs.push (target.trimAscii.toString, newName.trimAscii.toString)
-    | _ => .error s!"Invalid batch line (expected `<target>\\t<new_name>`): `{trimmed}`"
+    let lineTrimmed := rawLine.trimAscii.toString
+    if lineTrimmed.isEmpty || lineTrimmed.startsWith "#" then
+      acc
+    else
+      (lineTrimmed.splitOn ",").foldl (init := acc) fun innerAcc rawEntry => do
+        let pairs ← innerAcc
+        let entry := rawEntry.trimAscii.toString
+        if entry.isEmpty then return pairs
+        let parts := ((entry.splitOn " ").flatMap fun s => s.splitOn "\t").filter (!·.isEmpty)
+        match parts with
+        | [target, newName] => return pairs.push (target, newName)
+        | _ => .error s!"Invalid batch entry (expected `<target> <new_name>`): `{entry}`"
 
 /-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass. -/
 def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
