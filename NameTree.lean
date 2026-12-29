@@ -1391,16 +1391,15 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
           IO.println s!"[{tag}] {site.filePath}:{site.line}:{site.column}: `{site.text}`"
       return 0
 
-/-- Collect rename plans + optional file rename `(oldPath, newPath)` for a single `(rawTarget, newName)` pair. -/
-def planSingleRename (ws : WorkspaceIleans) (rawTarget newName : String) :
+/-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
+def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
+    (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Std.HashSet String))
+    (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
-  if !isValidLeanIdentifier newName then
-    return .error s!"Invalid Lean identifier `{newName}`."
-  match ← resolveSemanticTarget ws.modules (parseTarget rawTarget) with
-  | .error msg => return .error msg
-  | .ok (.globalDecl _ modStr fullConst oldShort) =>
-    if hasGlobalNameCollision ws.modules modStr fullConst newName then
-      return .error s!"Collision: `{newName}` already exists in module `{modStr}`."
+  match resolved with
+  | .globalDecl _ modStr fullConst oldShort =>
+    if let some errMsg := findGlobalNameCollision? ws.modules modStr fullConst newName vacatedGlobals then
+      return .error errMsg
     let searchPaths ← discoverLeanSearchPaths
     initSearchPath (← findSysroot) searchPaths
     let env ← importModules #[{ module := modStr.toName, importAll := true }] {} (loadExts := false) (level := .private)
@@ -1408,14 +1407,17 @@ def planSingleRename (ws : WorkspaceIleans) (rawTarget newName : String) :
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
     return .ok (plans, none)
-  | .ok (.localBinder filePath modName sLine eLine oldLocal lineFilter?) =>
-    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter? with
+  | .localBinder filePath modName sLine eLine oldLocal lineFilter? =>
+    let scopeKey := s!"{filePath}:{sLine}:{eLine}"
+    let vacatedLocals := vacatedLocalsMap.getD scopeKey {}
+    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter? vacatedLocals with
     | .error msg => return .error msg
     | .ok plan => return .ok (#[plan], none)
-  | .ok (.fileModule oldFilePath oldModName) =>
+  | .fileModule oldFilePath oldModName =>
     let newModName := String.intercalate "." ((oldModName.components.map Name.toString).dropLast ++ [newName])
     let newFilePath := String.intercalate "/" ((oldFilePath.splitOn "/").dropLast ++ [newName ++ ".lean"])
-    if ← (newFilePath : System.FilePath).pathExists then
+    if newFilePath != oldFilePath && !vacatedFiles.contains newFilePath &&
+        (← (newFilePath : System.FilePath).pathExists) then
       return .error s!"Collision: target file `{newFilePath}` already exists."
     let plans ← collectModuleImportPlans ws.modules oldModName.toString newModName
     return .ok (plans, some (oldFilePath, newFilePath))
@@ -1437,15 +1439,58 @@ def parseBatchRenameLines (text : String) : Except String (Array (String × Stri
         | [target, newName] => return pairs.push (target, newName)
         | _ => .error s!"Invalid batch entry (expected `<target> <new_name>`): `{entry}`"
 
-/-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass. -/
+/-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass,
+    checking intra-batch and cross-module workspace collisions before planning or writing edits. -/
 def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     (excludes : List String) (allowStale : Bool) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
   if let some code ← checkStaleIleans ws allowStale then return code
+  let mut resolvedPairs : Array (ResolvedTarget × String) := #[]
+  let mut vacatedGlobals : Std.HashSet String := {}
+  let mut vacatedLocalsMap : Std.HashMap String (Std.HashSet String) := {}
+  let mut vacatedFiles : Std.HashSet String := {}
+  let mut claimedGlobals : Std.HashMap String String := {}
+  let mut claimedLocals : Std.HashMap String String := {}
+  let mut claimedFiles : Std.HashMap String String := {}
+  for (rawTarget, newName) in pairs do
+    if !isValidLeanIdentifier newName then
+      IO.eprintln s!"[name-tree] Error: Invalid Lean identifier `{newName}`."
+      return 1
+    match ← resolveSemanticTarget ws.modules (parseTarget rawTarget) with
+    | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
+    | .ok resolved =>
+      match resolved with
+      | .globalDecl _ modStr fullConst _ =>
+        let newFull := renamedFullConstName fullConst newName
+        if let some prevTarget := claimedGlobals[newFull]? then
+          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}`."
+          return 1
+        claimedGlobals := claimedGlobals.insert newFull rawTarget
+        if newFull != fullConst then
+          vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
+      | .localBinder filePath _ sLine eLine oldLocal _ =>
+        let scopeKey := s!"{filePath}:{sLine}:{eLine}"
+        let claimKey := s!"{scopeKey}:{newName}"
+        if let some prevTarget := claimedLocals[claimKey]? then
+          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to local `{newName}`."
+          return 1
+        claimedLocals := claimedLocals.insert claimKey rawTarget
+        if newName != oldLocal then
+          let existing := vacatedLocalsMap.getD scopeKey {}
+          vacatedLocalsMap := vacatedLocalsMap.insert scopeKey (existing.insert oldLocal)
+      | .fileModule oldFilePath _ =>
+        let newFilePath := String.intercalate "/" ((oldFilePath.splitOn "/").dropLast ++ [newName ++ ".lean"])
+        if let some prevTarget := claimedFiles[newFilePath]? then
+          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to file `{newFilePath}`."
+          return 1
+        claimedFiles := claimedFiles.insert newFilePath rawTarget
+        if newFilePath != oldFilePath then
+          vacatedFiles := vacatedFiles.insert oldFilePath
+      resolvedPairs := resolvedPairs.push (resolved, newName)
   let mut allPlans : Array FileRenamePlan := #[]
   let mut fileRenames : Array (String × String) := #[]
-  for (rawTarget, newName) in pairs do
-    match ← planSingleRename ws rawTarget newName with
+  for (resolved, newName) in resolvedPairs do
+    match ← planResolvedRename ws resolved newName vacatedGlobals vacatedLocalsMap vacatedFiles with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok (plans, fileMove?) =>
       allPlans := allPlans ++ plans

@@ -353,21 +353,47 @@ def collectGlobalReferenceSites (ileans : Array LoadedModuleIlean)
         sites := sites.push { filePath := entry.sourcePath, line := loc.startPosLine + 1, column := loc.startPosCharacter, isDefinition := false, text }
   return sites
 
-/-- Check if renaming `targetConst` to `newShort` collides with an existing declaration in `targetModule`. -/
-def hasGlobalNameCollision (ileans : Array LoadedModuleIlean)
-    (targetModule targetConst newShort : String) : Bool :=
-  let newFull :=
-    match (targetConst.splitOn ".").reverse with
-    | [] => newShort
-    | _ :: revPrefix => String.intercalate "." (revPrefix.reverse ++ [newShort])
-  ileans.any fun entry =>
-    entry.ilean.module.toString == targetModule &&
-      entry.ilean.references.foldl (init := false) fun found ident refInfo =>
-        found || match ident with
-          | .const modName constName =>
-            modName == targetModule && refInfo.definition?.isSome &&
-              matchesIleanConstName constName targetModule newFull
-          | .fvar _ _ => false
+/-- Compute the renamed full constant name by replacing the final dot-separated component of `targetConst`. -/
+def renamedFullConstName (targetConst newShort : String) : String :=
+  match (targetConst.splitOn ".").reverse with
+  | [] => newShort
+  | _ :: revPrefix => String.intercalate "." (revPrefix.reverse ++ [newShort])
+
+/-- Check if renaming `targetConst` to `newShort` collides with an existing declaration in `targetModule`
+    or any other workspace module (ignoring constants vacated in the same atomic batch). -/
+def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
+    (targetModule targetConst newShort : String)
+    (vacatedGlobals : Std.HashSet String := {}) : Option String :=
+  let newFull := renamedFullConstName targetConst newShort
+  if newFull == targetConst then none
+  else
+    ileans.foldl (init := none) fun found entry =>
+      match found with
+      | some msg => some msg
+      | none =>
+        let entryMod := entry.ilean.module.toString
+        entry.ilean.references.foldl (init := none) fun innerFound ident refInfo =>
+          match innerFound with
+          | some msg => some msg
+          | none =>
+            match ident with
+            | .const modName constName =>
+              if modName == entryMod && refInfo.definition?.isSome then
+                let collidesSameMod :=
+                  entryMod == targetModule &&
+                    matchesIleanConstName constName targetModule newFull &&
+                    !vacatedGlobals.contains s!"{entryMod}:{newFull}"
+                let collidesOtherMod :=
+                  entryMod != targetModule &&
+                    constName == newFull &&
+                    !vacatedGlobals.contains s!"{entryMod}:{newFull}"
+                if collidesSameMod then
+                  some s!"Collision: `{newFull}` already exists in module `{targetModule}`."
+                else if collidesOtherMod then
+                  some s!"Collision: `{newFull}` already exists in workspace module `{entryMod}`."
+                else none
+              else none
+            | .fvar _ _ => none
 
 /-- Collect all cross-file `FileRenamePlan`s for renaming global constant `targetModule`/`targetConst`. -/
 def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedModuleIlean)
@@ -515,14 +541,16 @@ def collectLocalReferenceSites (filePath : String) (moduleName : Name)
       return .ok all
 
 /-- Collect exact `FVarId`-scoped byte edits for renaming a local parameter/variable, rejecting
-    shadowing ambiguity and local capture collisions. -/
+    shadowing ambiguity and local capture collisions (ignoring locals vacated in the same batch). -/
 def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal newLocal : String)
-    (lineFilter? : Option Nat) : IO (Except String FileRenamePlan) := do
+    (lineFilter? : Option Nat) (vacatedLocals : Std.HashSet String := {}) :
+    IO (Except String FileRenamePlan) := do
   match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine with
   | .error msg => return .error msg
   | .ok groups =>
-    if groups.any (fun g => g.name == newLocal) then
+    if newLocal != oldLocal && !vacatedLocals.contains newLocal &&
+        groups.any (fun g => g.name == newLocal) then
       return .error s!"Collision: local binder `{newLocal}` already exists in this declaration in `{filePath}`."
     match selectUniqueLocalGroup groups oldLocal lineFilter? filePath with
     | .error msg => return .error msg
