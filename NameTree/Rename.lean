@@ -293,8 +293,14 @@ def collectEditsFromLocations (source : String) (fileMap : FileMap)
       | none => edits
     else edits
 
-/-- Collect `namespace`/`end`/`open` header edits matching `oldShort` in `source` via `Lean.Parser`. -/
-def collectNamespaceCommandEdits (environment : Environment) (source filePath : String)
+/-- Return `true` iff namespace/export identifier `slice` refers to `targetConst` (e.g., `EqRel`,
+    `Ardent.EqRel`, or a suffix of `targetConst`), preventing false matches on unrelated namespaces
+    like `ArdentProofs.Core.EqRel` when renaming `Ardent.EqRel`. -/
+def matchesNamespaceTarget (slice targetConst oldShort : String) : Bool :=
+  slice == oldShort || slice == targetConst || targetConst.endsWith ("." ++ slice)
+
+/-- Collect `namespace`/`end`/`open`/`export` header edits matching `targetConst` in `source` via `Lean.Parser`. -/
+def collectNamespaceCommandEdits (environment : Environment) (source filePath targetConst : String)
     (oldShort newShort : String) : IO (Array ByteEdit) := do
   let inputCtx := Parser.mkInputContext source filePath
   let (_, parserState, _) ← Parser.parseHeader inputCtx
@@ -302,12 +308,14 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath : 
   let rec walkSyntax : Syntax → Array ByteEdit → Array ByteEdit
     | .ident (.original _ startPos _ endPos) _ _ _, acc =>
       let slice := String.Pos.Raw.extract source startPos endPos
-      match replaceDottedComponent slice oldShort newShort with
-      | some replacement =>
-        if replacement != slice then
-          acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
-        else acc
-      | none => acc
+      if matchesNamespaceTarget slice targetConst oldShort then
+        match replaceLastIdentifierComponent slice oldShort newShort with
+        | some replacement =>
+          if replacement != slice then
+            acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
+          else acc
+        | none => acc
+      else acc
     | .node _ _ args, acc => args.foldl (fun current child => walkSyntax child current) acc
     | _, acc => acc
   let rec scanCommands (fuel : Nat) (state : Parser.ModuleParserState) (acc : Array ByteEdit) : Array ByteEdit :=
@@ -320,8 +328,53 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath : 
         let kind := stx.getKind
         let isNsCmd :=
           kind == ``Parser.Command.namespace || kind == ``Parser.Command.end ||
-          kind == ``Parser.Command.open
+          kind == ``Parser.Command.open || kind == ``Parser.Command.export
         let nextAcc := if isNsCmd then walkSyntax stx acc else acc
+        if nextState.pos == state.pos then nextAcc
+        else scanCommands remaining nextState nextAcc
+  return scanCommands (source.length + 1) parserState #[]
+
+/-- Collect qualified identifier edits inside Lean syntax quotations `` `(...) `` and double-backtick
+    name quotations ``` ``... ``` matching `targetConst` or `targetConst.<child>`. -/
+def collectSyntaxQuotationEdits (environment : Environment) (source filePath targetConst : String)
+    (oldShort newShort : String) : IO (Array ByteEdit) := do
+  if !source.contains '`' || (source.splitOn targetConst).length ≤ 1 then
+    return #[]
+  let inputCtx := Parser.mkInputContext source filePath
+  let (_, parserState, _) ← Parser.parseHeader inputCtx
+  let pmctx : Parser.ParserModuleContext := { env := environment, options := {} }
+  let rec walkQuoted (inQuot : Bool) : Syntax → Array ByteEdit → Array ByteEdit
+    | .ident (.original _ startPos _ endPos) _ _ _, acc =>
+      if !inQuot then acc
+      else
+        let slice := String.Pos.Raw.extract source startPos endPos
+        let isExact := slice == targetConst
+        let isChild := slice.startsWith (targetConst ++ ".")
+        if isExact || isChild then
+          let replaced? :=
+            if isExact then replaceLastIdentifierComponent slice oldShort newShort
+            else replaceDottedComponent slice oldShort newShort
+          match replaced? with
+          | some replacement =>
+            if replacement != slice then
+              acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
+            else acc
+          | none => acc
+        else acc
+    | .node _ kind args, acc =>
+      let kindStr := kind.toString
+      let nowInQuot :=
+        inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+      args.foldl (fun current child => walkQuoted nowInQuot child current) acc
+    | _, acc => acc
+  let rec scanCommands (fuel : Nat) (state : Parser.ModuleParserState) (acc : Array ByteEdit) : Array ByteEdit :=
+    match fuel with
+    | 0 => acc
+    | remaining + 1 =>
+      let (stx, nextState, _) := Parser.parseCommand inputCtx pmctx state {}
+      if Parser.isTerminalCommand stx then acc
+      else
+        let nextAcc := walkQuoted false stx acc
         if nextState.pos == state.pos then nextAcc
         else scanCommands remaining nextState nextAcc
   return scanCommands (source.length + 1) parserState #[]
@@ -408,18 +461,23 @@ def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedM
         if modName == targetModule && matchesIleanConstName constName targetModule targetConst then
           if let some defLoc := refInfo.definition? then directLocs := directLocs.push defLoc
           directLocs := directLocs ++ refInfo.usages
-        else if modName == targetModule && isChildOfIleanConstName constName targetModule targetConst then
+        else if isChildOfIleanConstName constName modName targetConst then
+          if let some defLoc := refInfo.definition? then childLocs := childLocs.push defLoc
           childLocs := childLocs ++ refInfo.usages
       | .fvar _ _ => pure ()
-    if !directLocs.isEmpty || !childLocs.isEmpty then
-      let source ← IO.FS.readFile entry.sourcePath
+    let source ← IO.FS.readFile entry.sourcePath
+    let hasQuotCandidate := source.contains '`' && (source.splitOn targetConst).length > 1
+    if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate then
       let fileMap := FileMap.ofString source
       let directEdits := collectEditsFromLocations source fileMap directLocs oldShort newShort false
       let childEdits := collectEditsFromLocations source fileMap childLocs oldShort newShort true
       let nsEdits ←
-        if childLocs.isEmpty then pure #[]
-        else collectNamespaceCommandEdits environment source entry.sourcePath oldShort newShort
-      let allEdits := directEdits ++ childEdits ++ nsEdits
+        if childLocs.isEmpty && directLocs.isEmpty then pure #[]
+        else collectNamespaceCommandEdits environment source entry.sourcePath targetConst oldShort newShort
+      let quotEdits ←
+        if !hasQuotCandidate then pure #[]
+        else collectSyntaxQuotationEdits environment source entry.sourcePath targetConst oldShort newShort
+      let allEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits
       if !allEdits.isEmpty then
         plans := plans.push { filePath := entry.sourcePath, edits := allEdits }
   return plans
