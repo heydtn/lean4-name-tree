@@ -1187,7 +1187,6 @@ def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
             match child with
             | .mk .namespaceDecl nsName _ _ _ => some ((nsName.splitOn ".").filter (!·.isEmpty))
             | _ => none).mergeSort fun a b => a.length ≥ b.length
-          let strippedMod := if modParts.isPrefixOf activeParts then activeParts.drop modParts.length else activeParts
           let rec stripNsLoop (fuel : Nat) (cur : List String) : List String :=
             match fuel with
             | 0 => cur
@@ -1195,8 +1194,13 @@ def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
               match nsPrefixes.find? fun ns => ns.isPrefixOf cur && cur.length > ns.length with
               | some ns => stripNsLoop remaining (cur.drop ns.length)
               | none => cur
-          let stripped := stripNsLoop nsPrefixes.length strippedMod
-          let matched := children.flatMap (matchNode stripped)
+          let strippedNs := stripNsLoop nsPrefixes.length activeParts
+          let matchedNs := children.flatMap (matchNode strippedNs)
+          let matched :=
+            if !matchedNs.isEmpty then matchedNs
+            else
+              let strippedMod := if modParts.isPrefixOf activeParts then activeParts.drop modParts.length else activeParts
+              children.flatMap (matchNode (stripNsLoop nsPrefixes.length strippedMod))
           if matched.isEmpty then [] else [TreeNode.mk .file name line matched]
       | _ =>
         match activeParts with
@@ -1923,7 +1927,8 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     IO.println s!"[dry-run] Would update {report.editsApplied} site(s) across {report.filesTouched} file(s)."
     return 0
   else
-    saveUndoSnapshot ws allPlans fileRenames
+    if !allPlans.isEmpty || !fileRenames.isEmpty then
+      saveUndoSnapshot ws allPlans fileRenames
     match ← applyRenamePlans allPlans with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok report =>
