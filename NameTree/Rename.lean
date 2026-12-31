@@ -943,14 +943,18 @@ def findBatchGlobalCollisions? (ileans : Array LoadedModuleIlean)
               innerAcc.push (isPriv, entryMod, userConst, eff)
             else innerAcc
           | .fvar _ _ => innerAcc
-    let movedTargets : Std.HashSet String :=
-      allDefs.foldl (init := {}) fun acc (_, _, userConst, eff) =>
-        if eff != userConst then acc.insert eff else acc
+    let (movedPubTargets, movedPrivTargets) :
+        Std.HashSet String × Std.HashSet (String × String) :=
+      allDefs.foldl (init := ({}, {})) fun (pubAcc, privAcc) (isPriv, entryMod, userConst, eff) =>
+        if eff != userConst then
+          if isPriv then (pubAcc, privAcc.insert (entryMod, eff))
+          else (pubAcc.insert eff, privAcc)
+        else (pubAcc, privAcc)
     let rec checkDefs (idx : Nat) (modSeen : Std.HashMap (String × String) String)
         (pubSeen : Std.HashMap String (String × String)) : Option String :=
       if h : idx < allDefs.size then
         let (isPriv, entryMod, userConst, eff) := allDefs[idx]'h
-        if !movedTargets.contains eff then
+        if !movedPubTargets.contains eff && !movedPrivTargets.contains (entryMod, eff) then
           checkDefs (idx + 1) modSeen pubSeen
         else
           match modSeen[(entryMod, eff)]? with
@@ -958,7 +962,7 @@ def findBatchGlobalCollisions? (ileans : Array LoadedModuleIlean)
             some s!"Collision: `{eff}` in module `{entryMod}` is claimed by both `{prev}` and `{userConst}`."
           | none =>
             let nextModSeen := modSeen.insert (entryMod, eff) userConst
-            if !isPriv then
+            if !isPriv && movedPubTargets.contains eff then
               match pubSeen[eff]? with
               | some (prevMod, prevUser) =>
                 some s!"Collision: `{eff}` is claimed by both `{prevUser}` (module `{prevMod}`) and `{userConst}` (module `{entryMod}`)."
