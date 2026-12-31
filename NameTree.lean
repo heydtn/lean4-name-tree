@@ -129,38 +129,42 @@ def isDottedIdentifierCharacter (character : Char) : Bool :=
 /-- Strip `--` line comments, nested `/- ... -/` block comments, and `"..."` string literals
     from `text` (preserving newlines). -/
 def stripLeanCommentsAndStrings (text : String) : String :=
-  let rec scan (remaining : List Char) (blockDepth : Nat) (inLineComment inString : Bool)
+  let rec scan (remaining : List Char) (blockDepth : Nat) (inLineComment inString prevWasIdent : Bool)
       (accumulator : List Char) : String :=
     if inLineComment then
       match remaining with
       | [] => String.ofList accumulator.reverse
-      | '\n' :: rest => scan rest 0 false false ('\n' :: accumulator)
-      | _ :: rest => scan rest 0 true false accumulator
+      | '\n' :: rest => scan rest 0 false false false ('\n' :: accumulator)
+      | _ :: rest => scan rest 0 true false false accumulator
     else if blockDepth > 0 then
       match remaining with
       | [] => String.ofList accumulator.reverse
-      | '/' :: '-' :: tail => scan tail (blockDepth + 1) false false accumulator
-      | '-' :: '/' :: tail => scan tail (blockDepth - 1) false false (' ' :: accumulator)
-      | '\n' :: rest => scan rest blockDepth false false ('\n' :: accumulator)
-      | _ :: rest => scan rest blockDepth false false accumulator
+      | '/' :: '-' :: tail => scan tail (blockDepth + 1) false false false accumulator
+      | '-' :: '/' :: tail => scan tail (blockDepth - 1) false false false (' ' :: accumulator)
+      | '\n' :: rest => scan rest blockDepth false false false ('\n' :: accumulator)
+      | _ :: rest => scan rest blockDepth false false false accumulator
     else if inString then
       match remaining with
       | [] => String.ofList accumulator.reverse
-      | '\\' :: _ :: tail => scan tail 0 false true accumulator
-      | '"' :: rest => scan rest 0 false false (' ' :: accumulator)
-      | '\n' :: rest => scan rest 0 false true ('\n' :: accumulator)
-      | _ :: rest => scan rest 0 false true accumulator
+      | '\\' :: _ :: tail => scan tail 0 false true false accumulator
+      | '"' :: rest => scan rest 0 false false false (' ' :: accumulator)
+      | '\n' :: rest => scan rest 0 false true false ('\n' :: accumulator)
+      | _ :: rest => scan rest 0 false true false accumulator
     else
       match remaining with
       | [] => String.ofList accumulator.reverse
-      | '-' :: '-' :: tail => scan tail 0 true false (' ' :: accumulator)
-      | '/' :: '-' :: tail => scan tail 1 false false (' ' :: accumulator)
-      | '\'' :: '\\' :: _ :: '\'' :: tail => scan tail 0 false false (' ' :: accumulator)
-      | '\'' :: _ :: '\'' :: tail => scan tail 0 false false (' ' :: accumulator)
-      | '"' :: rest => scan rest 0 false true (' ' :: accumulator)
-      | character :: rest => scan rest 0 false false (character :: accumulator)
+      | '-' :: '-' :: tail => scan tail 0 true false false (' ' :: accumulator)
+      | '/' :: '-' :: tail => scan tail 1 false false false (' ' :: accumulator)
+      | '\'' :: '\\' :: c :: '\'' :: tail =>
+        if !prevWasIdent then scan tail 0 false false false (' ' :: accumulator)
+        else scan ('\\' :: c :: '\'' :: tail) 0 false false true ('\'' :: accumulator)
+      | '\'' :: c :: '\'' :: tail =>
+        if !prevWasIdent then scan tail 0 false false false (' ' :: accumulator)
+        else scan (c :: '\'' :: tail) 0 false false true ('\'' :: accumulator)
+      | '"' :: rest => scan rest 0 false true false (' ' :: accumulator)
+      | character :: rest => scan rest 0 false false (isIdentifierCharacter character) (character :: accumulator)
   termination_by remaining.length
-  scan text.toList 0 false false []
+  scan text.toList 0 false false false []
 
 /-- Extract all identifier tokens appearing in `text` into a `Std.HashSet String`. -/
 def extractIdentifierTokens (text : String) : Std.HashSet String :=
@@ -983,7 +987,7 @@ def buildFileTree (environment : Environment) (instanceNames : Std.HashSet Name)
 
 /-- Convert a workspace-relative `.lean` file path into its Lean module `Name`. -/
 def filePathToModuleName (rawPath : String) : Name :=
-  let normalized := if rawPath.startsWith "./" then (rawPath.drop 2).toString else rawPath
+  let normalized := normalizeRelativePath rawPath
   let withoutProofsPrefix :=
     if normalized.startsWith "proofs/" then (normalized.drop 7).toString else normalized
   let withoutExtension :=
@@ -997,7 +1001,7 @@ def filePathToModuleName (rawPath : String) : Name :=
 /-- Resolve a `.lean` file path to its compiled Lean module `Name` by stripping any Lake `srcDir`
     prefix (`proofs/`, `tools/check-names/`, `src/`, etc.) whose `.olean` exists in `.lake/build/lib/lean/`. -/
 def resolveFilePathToModuleName (rawPath : String) : IO Name := do
-  let normalized := if rawPath.startsWith "./" then (rawPath.drop 2).toString else rawPath
+  let normalized := normalizeRelativePath rawPath
   let withoutExtension :=
     if normalized.endsWith ".lean" then (normalized.dropEnd 5).toString else normalized
   let parts := (withoutExtension.splitOn "/").filter fun part => !part.isEmpty && part != "."
@@ -1184,10 +1188,14 @@ def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
             | .mk .namespaceDecl nsName _ _ _ => some ((nsName.splitOn ".").filter (!·.isEmpty))
             | _ => none
           let strippedMod := if modParts.isPrefixOf activeParts then activeParts.drop modParts.length else activeParts
-          let stripped :=
-            match nsPrefixes.find? fun ns => ns.isPrefixOf strippedMod && strippedMod.length > ns.length with
-            | some ns => strippedMod.drop ns.length
-            | none => strippedMod
+          let rec stripNsLoop (fuel : Nat) (cur : List String) : List String :=
+            match fuel with
+            | 0 => cur
+            | remaining + 1 =>
+              match nsPrefixes.find? fun ns => ns.isPrefixOf cur && cur.length > ns.length with
+              | some ns => stripNsLoop remaining (cur.drop ns.length)
+              | none => cur
+          let stripped := stripNsLoop nsPrefixes.length strippedMod
           let matched := children.flatMap (matchNode stripped)
           if matched.isEmpty then [] else [TreeNode.mk .file name line matched]
       | _ =>
@@ -1392,7 +1400,35 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
   | some filePath, none, some localName =>
     match target.lineHint with
     | .atLine ln =>
-      return .ok (.localBinder filePath (← resolveFilePathToModuleName filePath) ln ln localName (.atLine ln))
+      -- Find the innermost `.ilean` declaration covering line `ln` so collision checks, `ORPHAN`
+      -- fvars, and `parentConst?` named-arg updates work across the entire enclosing declaration.
+      let enclosing? :=
+        match ileans.find? (fun (e : LoadedModuleIlean) => e.sourcePath == filePath) with
+        | none => none
+        | some e =>
+          let modStr := e.ilean.module.toString
+          let best := e.ilean.decls.foldl (init := (none : Option (String × Nat × Nat))) fun (cur : Option (String × Nat × Nat)) k (dr : Lsp.DeclInfo) =>
+            let s := dr.range.start.line + 1
+            let ed := dr.range.end.line + 1
+            if s ≤ ln && ln ≤ ed then
+              match cur with
+              | none => some (k, s, ed)
+              | some (_, bs, be) => if (ed - s) < (be - bs) then some (k, s, ed) else cur
+            else cur
+          best.map fun (k, s, ed) =>
+            let userFull := stripIleanPrivatePrefix modStr k
+            let excluded := e.ilean.decls.foldl (init := (#[] : Array (Nat × Nat))) fun (acc : Array (Nat × Nat)) ck (cdr : Lsp.DeclInfo) =>
+              if isChildOfIleanConstName ck modStr userFull then
+                let cs := cdr.range.start.line + 1
+                let ce := cdr.range.end.line + 1
+                if cs == s && ce == ed then acc else acc.push (cs, ce)
+              else acc
+            (modStr, userFull, s, ed, excluded)
+      match enclosing? with
+      | some (modStr, userFull, s, ed, excluded) =>
+        return .ok (.localBinder filePath modStr.toName s ed localName (.atLine ln) (some (modStr, userFull)) excluded)
+      | none =>
+        return .ok (.localBinder filePath (← resolveFilePathToModuleName filePath) ln ln localName (.atLine ln))
     | _ =>
       return .error s!"File-scoped local target `{target.raw}` requires `@<line>` (e.g. `{filePath}#{localName}@42`)."
   | fileHint?, some parentSym, some localName =>

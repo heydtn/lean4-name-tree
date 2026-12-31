@@ -226,7 +226,7 @@ def locationToByteRange (fileMap : FileMap) (location : Lsp.RefInfo.Location) : 
   (startPos.byteIdx, endPos.byteIdx)
 
 /-- Normalize a relative file/directory path by stripping repeated leading `"./"` prefixes
-    (preserving `"."` for `"./"` / `"././"`) and any trailing `"/"` (when length > 1). -/
+    (preserving `"."` for `"./"` / `"././"`) and repeated trailing `"/"` (when length > 1). -/
 def normalizeRelativePath (p : String) : String :=
   let rec stripLeading (fuel : Nat) (s : String) : String :=
     match fuel with
@@ -234,11 +234,16 @@ def normalizeRelativePath (p : String) : String :=
     | remaining + 1 =>
       if s.startsWith "./" then stripLeading remaining (s.drop 2).toString
       else s
+  let rec stripTrailing (fuel : Nat) (s : String) : String :=
+    match fuel with
+    | 0 => s
+    | remaining + 1 =>
+      if s.length > 1 && s.endsWith "/" then
+        stripTrailing remaining (String.ofList (s.toList.take (s.length - 1)))
+      else s
   let noLead := stripLeading p.length p
   let base := if !p.isEmpty && noLead.isEmpty then "." else noLead
-  if base.length > 1 && base.endsWith "/" then
-    String.ofList (base.toList.take (base.length - 1))
-  else base
+  stripTrailing base.length base
 
 theorem normalizeRelativePath_of_clean (p : String)
     (hNoLead : p.startsWith "./" = false) (hNoTrail : (p.length > 1 && p.endsWith "/") = false) :
@@ -250,14 +255,20 @@ theorem normalizeRelativePath_of_clean (p : String)
     | succ n =>
       unfold normalizeRelativePath.stripLeading
       simp [hNoLead]
-  simp [hStrip, hNoTrail]
+  have hTrail : normalizeRelativePath.stripTrailing p.length p = p := by
+    cases hLen : p.length with
+    | zero => rfl
+    | succ n =>
+      unfold normalizeRelativePath.stripTrailing
+      simp [hNoTrail]
+  simp [hStrip, hTrail]
 
 /-- Return `true` iff `path` is excluded by any prefix in `excludes`. -/
 def isExcludedPath (excludes : List String) (path : String) : Bool :=
   let normPath := normalizeRelativePath path
   excludes.any fun rawPrefix =>
     let cleaned := normalizeRelativePath rawPrefix
-    normPath == cleaned || normPath.startsWith (cleaned ++ "/")
+    cleaned == "." || normPath == cleaned || normPath.startsWith (cleaned ++ "/")
 
 /-- Dynamically discover Lean search paths from `LEAN_PATH`, `.lake/build/lib/lean`, and
     all `.lake/packages/*/.lake/build/lib/lean` directories in the current workspace. -/
@@ -1472,6 +1483,8 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     match selectLocalGroups groups oldLocal lineFilter filePath with
     | .error msg => return .error msg
     | .ok selected =>
+      if newLocal == oldLocal then
+        return .ok ({ filePath, edits := #[] }, false)
       let source ← IO.FS.readFile filePath
       let env ← loadModuleEnvironmentCached moduleName.toString
       let punnedRanges ←
