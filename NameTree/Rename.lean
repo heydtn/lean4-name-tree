@@ -906,6 +906,14 @@ def moduleDefinesPrivateConst (ileans : Array LoadedModuleIlean)
   | some e =>
     (e.ilean.references.get? (.const modName s!"_private.{modName}.0.{targetConst}")).bind (·.definition?) |>.isSome
 
+/-- Return `true` iff `modName`'s `.ilean` defines a `public` declaration named `targetConst`. -/
+def moduleDefinesPublicConst (ileans : Array LoadedModuleIlean)
+    (modName targetConst : String) : Bool :=
+  match ileans.find? fun e => e.ilean.module.toString == modName with
+  | none => false
+  | some e =>
+    (e.ilean.references.get? (.const modName targetConst)).bind (·.definition?) |>.isSome
+
 /-- Compute the composed post-batch user-facing constant name for `(cPriv, cMod, userConst)` under
     all global renames `(rPriv, rMod, rFull, rNewShort)` in `batchGlobals`, applying every matching
     prefix/exact rename at its exact dot-component index. -/
@@ -920,7 +928,9 @@ def effectiveGlobalName (ileans : Array LoadedModuleIlean)
       let matchesVis :=
         if isExact then cMod == rMod && cPriv == rPriv
         else if rPriv then cMod == rMod && cPriv
-        else cMod == rMod || !cPriv || !moduleDefinesPrivateConst ileans cMod rFull
+        else cMod == rMod ||
+          (!moduleDefinesPublicConst ileans cMod rFull &&
+            (!cPriv || !moduleDefinesPrivateConst ileans cMod rFull))
       if (isExact || isChild) && matchesVis then
         let rParts := rFull.splitOn "."
         if rParts.length > 0 && rParts.length ≤ curParts.length then
@@ -1223,8 +1233,10 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
     let entryMod := entry.ilean.module.toString
     if isPrivateTarget && entryMod != targetModule then
       continue
-    let shadowedByLocalPrivate :=
-      !isPrivateTarget && entryMod != targetModule && moduleDefinesPrivateConst ileans entryMod targetConst
+    let shadowedByLocal :=
+      !isPrivateTarget && entryMod != targetModule &&
+      (moduleDefinesPrivateConst ileans entryMod targetConst ||
+       moduleDefinesPublicConst ileans entryMod targetConst)
     let mut directLocs : Array Lsp.RefInfo.Location := #[]
     let mut childLocs : Array (Lsp.RefInfo.Location × Nat) := #[]
     for (ident, refInfo) in entry.ilean.references do
@@ -1237,8 +1249,10 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             (if isPrivateTarget then
                modName == targetModule && constName.startsWith s!"_private.{targetModule}.0."
              else
-               modName == targetModule || !constName.startsWith s!"_private.{modName}.0." ||
-                 !moduleDefinesPrivateConst ileans modName targetConst) then
+               modName == targetModule ||
+                 (!moduleDefinesPublicConst ileans modName targetConst &&
+                   (!constName.startsWith s!"_private.{modName}.0." ||
+                     !moduleDefinesPrivateConst ileans modName targetConst))) then
           let privPrefix := s!"_private.{modName}.0."
           let userChild :=
             if constName.startsWith privPrefix then (constName.drop privPrefix.length).toString
@@ -1249,16 +1263,17 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             for u in refInfo.usages do childLocs := childLocs.push (u, suffixLen)
       | .fvar _ _ => pure ()
     let source ← IO.FS.readFile entry.sourcePath
-    let hasQuotCandidate := !shadowedByLocalPrivate && source.contains '`' && (source.splitOn targetConst).length > 1
-    let hasKindCandidate := !shadowedByLocalPrivate && (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
+    let hasQuotCandidate := !shadowedByLocal && source.contains '`' && (source.splitOn targetConst).length > 1
+    let hasKindCandidate := !shadowedByLocal && (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
     let hasNsCandidate :=
-      !shadowedByLocalPrivate &&
+      !shadowedByLocal &&
       (source.splitOn oldShort).length > 1 &&
       ((source.splitOn "namespace").length > 1 || (source.splitOn "open").length > 1 ||
        (source.splitOn "export").length > 1)
     if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate || hasKindCandidate || hasNsCandidate then
       let fileMap := FileMap.ofString source
       let entryEnv ← loadModuleEnvironmentCached entryMod
+      let importsTarget := entryMod == targetModule || entryEnv.header.moduleNames.contains targetModule.toName
       let punnedRanges ←
         if !directLocs.isEmpty && (source.contains '{' || (source.splitOn "where").length > 1) then
           let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
@@ -1269,15 +1284,17 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             pure (rawPunned.fold (init := ({} : Std.HashSet (Nat × Nat))) fun acc rng => if constRanges.contains rng then acc.insert rng else acc)
         else pure {}
       let directEdits := collectEditsFromLocations entryEnv source fileMap directLocs oldShort newShort false punnedRanges isStructField
-      let childEdits := collectChildEditsFromLocations entryEnv source fileMap childLocs oldShort newShort
+      let childEdits :=
+        if importsTarget then collectChildEditsFromLocations entryEnv source fileMap childLocs oldShort newShort
+        else #[]
       let nsEdits ←
-        if shadowedByLocalPrivate || (!hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty) then pure #[]
+        if !importsTarget || shadowedByLocal || (!hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty) then pure #[]
         else collectNamespaceCommandEdits entryEnv source entry.sourcePath targetConst oldShort newShort
       let quotEdits ←
         if !hasQuotCandidate then pure #[]
         else collectSyntaxQuotationEdits entryEnv source entry.sourcePath targetConst oldShort newShort
       let kindEdits ←
-        if !hasKindCandidate then pure #[]
+        if !importsTarget || !hasKindCandidate then pure #[]
         else collectKindAttrEditsInSource entryEnv source entry.sourcePath targetConst oldShort newShort
       let allEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits ++ kindEdits
       if !allEdits.isEmpty then
