@@ -831,15 +831,18 @@ def collectKindAttrEditsInSource (environment : Environment) (source filePath ta
     IO (Array ByteEdit) := do
   let cmds ← parseFileCommandsCached environment source filePath
   let tParts := targetConst.splitOn "."
-  let matchesKindSlice (stack : ScopeStack) (opened : List (Nat × List String)) (slice : String) : Bool :=
-    let sliceParts := slice.splitOn "."
-    let directMatch :=
-      match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst false with
-      | some idx => idx + 1 == sliceParts.length
-      | none => false
-    directMatch ||
-      (!slice.startsWith "_root_." &&
-        opened.any fun (_, openParts) => openParts ++ sliceParts == tParts)
+  let findKindComponentIdx? (stack : ScopeStack) (opened : List (Nat × List String)) (slice : String) : Option Nat :=
+    match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst false with
+    | some idx => some idx
+    | none =>
+      if slice.startsWith "_root_." then none
+      else
+        let sliceParts := slice.splitOn "."
+        opened.findSome? fun (_, openParts) =>
+          let full := openParts ++ sliceParts
+          if tParts.isPrefixOf full && tParts.length > openParts.length then
+            some (tParts.length - 1 - openParts.length)
+          else none
   let rec walk (fuel : Nat) (stack : ScopeStack) (opened : List (Nat × List String))
       (stx : Syntax) (acc : Array ByteEdit) : ScopeStack × List (Nat × List String) × Array ByteEdit :=
     match fuel with
@@ -871,14 +874,15 @@ def collectKindAttrEditsInSource (environment : Environment) (source filePath ta
                 match optArgs[1]?, optArgs[3]? with
                 | some (Syntax.atom _ "kind"), some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
                   let slice := String.Pos.Raw.extract source startPos endPos
-                  if matchesKindSlice stack opened slice then
-                    match replaceLastIdentifierComponent slice oldShort newShort with
+                  match findKindComponentIdx? stack opened slice with
+                  | some compIdx =>
+                    match replaceComponentAt slice compIdx oldShort newShort with
                     | some replacement =>
                       if replacement != slice then
                         acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
                       else acc
                     | none => acc
-                  else acc
+                  | none => acc
                 | _, _ => acc
               | none => acc
             else acc
@@ -1072,8 +1076,8 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
     let hasKindCandidate := (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
     let hasNsCandidate :=
       (source.splitOn oldShort).length > 1 &&
-      ((source.splitOn "namespace ").length > 1 || (source.splitOn "open ").length > 1 ||
-       (source.splitOn "export ").length > 1)
+      ((source.splitOn "namespace").length > 1 || (source.splitOn "open").length > 1 ||
+       (source.splitOn "export").length > 1)
     if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate || hasKindCandidate || hasNsCandidate then
       let fileMap := FileMap.ofString source
       let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString

@@ -220,34 +220,33 @@ def extractDottedIdentifierTokens (text : String) : Std.HashSet String :=
 def extractDeclarationHeader (cleanCode : String) : String :=
   let rec scan (remaining : List Char) (parenDepth braceDepth bracketDepth : Nat)
       (previousWasIdentifier : Bool) (accumulator : List Char) : String :=
-    match remaining with
-    | [] => String.ofList accumulator.reverse
-    | character :: rest =>
-      let atTop := parenDepth == 0 && braceDepth == 0 && bracketDepth == 0
-      if atTop then
-        match character, rest with
-        | ':', '=' :: _ => String.ofList accumulator.reverse
-        | '|', '|' :: _ => scan rest parenDepth braceDepth bracketDepth false (character :: accumulator)
-        | '|', _ => String.ofList accumulator.reverse
-        | 'w', 'h' :: 'e' :: 'r' :: 'e' :: [] =>
-          if !previousWasIdentifier then String.ofList accumulator.reverse
-          else scan rest parenDepth braceDepth bracketDepth true (character :: accumulator)
-        | 'w', 'h' :: 'e' :: 'r' :: 'e' :: nextChar :: _ =>
-          if !previousWasIdentifier && !isIdentifierCharacter nextChar then String.ofList accumulator.reverse
-          else scan rest parenDepth braceDepth bracketDepth true (character :: accumulator)
-        | '(', _ => scan rest (parenDepth + 1) braceDepth bracketDepth false (character :: accumulator)
-        | '{', _ => scan rest parenDepth (braceDepth + 1) bracketDepth false (character :: accumulator)
-        | '[', _ => scan rest parenDepth braceDepth (bracketDepth + 1) false (character :: accumulator)
-        | _, _ => scan rest parenDepth braceDepth bracketDepth (isIdentifierCharacter character) (character :: accumulator)
-      else
-        match character with
-        | '(' => scan rest (parenDepth + 1) braceDepth bracketDepth false (character :: accumulator)
-        | ')' => scan rest (parenDepth - 1) braceDepth bracketDepth false (character :: accumulator)
-        | '{' => scan rest parenDepth (braceDepth + 1) bracketDepth false (character :: accumulator)
-        | '}' => scan rest parenDepth (braceDepth - 1) bracketDepth false (character :: accumulator)
-        | '[' => scan rest parenDepth braceDepth (bracketDepth + 1) false (character :: accumulator)
-        | ']' => scan rest parenDepth braceDepth (bracketDepth - 1) false (character :: accumulator)
-        | _ => scan rest parenDepth braceDepth bracketDepth (isIdentifierCharacter character) (character :: accumulator)
+    if parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 then
+      match remaining with
+      | [] => String.ofList accumulator.reverse
+      | ':' :: '=' :: _ => String.ofList accumulator.reverse
+      | '|' :: '|' :: tail => scan tail parenDepth braceDepth bracketDepth false ('|' :: '|' :: accumulator)
+      | '|' :: _ => String.ofList accumulator.reverse
+      | 'w' :: 'h' :: 'e' :: 'r' :: 'e' :: [] =>
+        if !previousWasIdentifier then String.ofList accumulator.reverse
+        else scan ['h', 'e', 'r', 'e'] parenDepth braceDepth bracketDepth true ('w' :: accumulator)
+      | 'w' :: 'h' :: 'e' :: 'r' :: 'e' :: nextChar :: tail =>
+        if !previousWasIdentifier && !isIdentifierCharacter nextChar then String.ofList accumulator.reverse
+        else scan ('h' :: 'e' :: 'r' :: 'e' :: nextChar :: tail) parenDepth braceDepth bracketDepth true ('w' :: accumulator)
+      | '(' :: tail => scan tail (parenDepth + 1) braceDepth bracketDepth false ('(' :: accumulator)
+      | '{' :: tail => scan tail parenDepth (braceDepth + 1) bracketDepth false ('{' :: accumulator)
+      | '[' :: tail => scan tail parenDepth braceDepth (bracketDepth + 1) false ('[' :: accumulator)
+      | ch :: tail => scan tail parenDepth braceDepth bracketDepth (isIdentifierCharacter ch) (ch :: accumulator)
+    else
+      match remaining with
+      | [] => String.ofList accumulator.reverse
+      | '(' :: rest => scan rest (parenDepth + 1) braceDepth bracketDepth false ('(' :: accumulator)
+      | ')' :: rest => scan rest (parenDepth - 1) braceDepth bracketDepth false (')' :: accumulator)
+      | '{' :: rest => scan rest parenDepth (braceDepth + 1) bracketDepth false ('{' :: accumulator)
+      | '}' :: rest => scan rest parenDepth (braceDepth - 1) bracketDepth false ('}' :: accumulator)
+      | '[' :: rest => scan rest parenDepth braceDepth (bracketDepth + 1) false ('[' :: accumulator)
+      | ']' :: rest => scan rest parenDepth braceDepth (bracketDepth - 1) false (']' :: accumulator)
+      | character :: rest => scan rest parenDepth braceDepth bracketDepth (isIdentifierCharacter character) (character :: accumulator)
+  termination_by remaining.length
   scan cleanCode.toList 0 0 0 false []
 
 /-- Extract the exact declaration name as written in the `.lean` source header: the longest dotted
