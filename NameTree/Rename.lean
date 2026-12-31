@@ -65,34 +65,13 @@ structure ReferenceSite where
   text : String
   deriving Repr
 
-/-- Return `true` iff `candidate` is a valid non-keyword single-component Lean identifier. -/
-def isValidLeanIdentifier (candidate : String) : Bool :=
-  match candidate.toList with
-  | [] => false
-  | first :: rest =>
-    let isIdentChar (ch : Char) : Bool :=
-      let code := ch.val
-      ch.isAlphanum || ch == '_' || ch == '\'' || ch == '?' || ch == '!' ||
-        (0x0370 ≤ code && code ≤ 0x03FF) || (0x2070 ≤ code && code ≤ 0x209F) ||
-        (0x00B2 ≤ code && code ≤ 0x00B9)
-    let reserved :=
-      match candidate with
-      | "_" | "def" | "theorem" | "structure" | "class" | "inductive" | "abbrev"
-      | "instance" | "namespace" | "end" | "variable" | "section" | "universe"
-      | "where" | "with" | "match" | "let" | "fun" | "if" | "then" | "else"
-      | "by" | "do" | "return" | "import" | "module" | "public" | "private"
-      | "open" | "export" | "syntax" | "macro" | "elab" | "attribute" | "axiom"
-      | "opaque" | "partial" | "unsafe" | "noncomputable" | "scoped" | "local"
-      | "protected" | "mutual" | "in" | "for" | "have" | "show" | "calc"
-      | "deriving" | "extends" | "macro_rules" | "elab_rules" | "declare_syntax_cat"
-      | "notation" | "infix" | "infixl" | "infixr" | "prefix" | "postfix"
-      | "set_option" | "example" | "initialize" | "builtin_initialize" => true
-      | _ => false
-    !reserved && (first.isAlpha || first == '_' || (0x0370 ≤ first.val && first.val ≤ 0x03FF)) &&
-      rest.all isIdentChar
+/-- Return `true` iff `stx` is any Lean antiquotation AST node (`$x`, `$(e)`, `$[xs]*`, etc.). -/
+def syntaxIsAntiquot (stx : Syntax) : Bool :=
+  stx.isAntiquot || stx.isAntiquotSplice || stx.isAntiquotSuffixSplice || stx.isTokenAntiquot
 
-theorem isValidLeanIdentifier_empty_false : isValidLeanIdentifier "" = false := by
-  rfl
+/-- Return `true` iff `stx` is a Lean syntax quotation AST node (`` `(...) ``, `` ``foo ``). -/
+def syntaxIsQuot (stx : Syntax) : Bool :=
+  stx.isQuot || stx.isOfKind ``Parser.Term.doubleQuotedName
 
 /-- Replace the final `.`-separated component of `slice` if it equals `oldShort`, preserving any
     leading qualification prefix (`Ardent.Foo.old` → `Ardent.Foo.new`, `old` → `new`). -/
@@ -403,6 +382,31 @@ def loadModuleEnvironmentCached (moduleNameStr : String) : IO Environment := do
     modEnvCache.modify fun m => m.insert moduleNameStr loaded
     return loaded
 
+/-- Single centralized Lean AST parsing entrypoints (`Parser.parseHeader`, `Parser.parseCommand`,
+    and `Parser.runParserCategory`). Every Lean source string parsed anywhere in `name-tree` goes
+    through these functions to produce real Lean `Syntax` ASTs. -/
+def parseFileHeader (source filePath : String) : IO Syntax := do
+  let inputCtx := Parser.mkInputContext source filePath
+  let (header, _, _) ← Parser.parseHeader inputCtx
+  return header.raw
+
+/-- Parse a single Lean term string into a Lean `Syntax` AST using `environment`. -/
+def parseLeanTermSyntax (environment : Environment) (input : String) : Option Syntax :=
+  (Parser.runParserCategory environment `term input).toOption
+
+/-- Return `true` iff `candidate` parses as a non-keyword single-component Lean identifier AST node. -/
+def isValidLeanIdentifier (environment : Environment) (candidate : String) : Bool :=
+  match parseLeanTermSyntax environment candidate with
+  | some (.ident _ _ (.str .anonymous _) _) => true
+  | _ => false
+
+/-- Return `true` iff `slice` parses as a Lean identifier AST node (single or dotted), rejecting
+    compound `.ilean` spans containing whitespace, parens, operators, etc. -/
+def isDottedIdentifierSlice (environment : Environment) (slice : String) : Bool :=
+  match parseLeanTermSyntax environment slice with
+  | some (.ident _ _ _ _) => true
+  | _ => false
+
 /-- Parse all top-level commands in `source` using Lean's real `Parser.parseHeader` and
     `Parser.parseCommand` with `environment`, cached per `(filePath, mainModule)`. -/
 def parseFileCommandsCached (environment : Environment) (source filePath : String) : IO (Array Syntax) := do
@@ -448,28 +452,11 @@ def collectPunnedStructFieldRanges (cmds : Array Syntax) : Std.HashSet (Nat × N
     | _, acc => acc
   cmds.foldl (fun acc cmd => walk cmd acc) {}
 
-/-- Return `true` iff `slice` is a non-empty dotted Lean identifier (only `.` and valid Lean
-    identifier characters; rejects compound `.ilean` spans containing whitespace, parens, etc.). -/
-def isDottedIdentifierSlice (slice : String) : Bool :=
-  !slice.isEmpty && slice.toList.all fun ch =>
-    let code := ch.val
-    ch == '.' || ch.isAlphanum || ch == '_' || ch == '\'' || ch == '?' || ch == '!' ||
-      (0x0370 ≤ code && code ≤ 0x03FF) || (0x2070 ≤ code && code ≤ 0x209F) ||
-      (0x00B2 ≤ code && code ≤ 0x00B9)
-
-theorem isDottedIdentifierSlice_of_contains_space (slice : String)
-    (hSpace : ' ' ∈ slice.toList) : isDottedIdentifierSlice slice = false := by
-  unfold isDottedIdentifierSlice
-  cases hEmpty : slice.isEmpty
-  · simp only [Bool.not_false, Bool.true_and, List.all_eq_false]
-    exact ⟨' ', hSpace, by decide⟩
-  · simp
-
 /-- Collect byte edits from `locations` in `source` by replacing the matching identifier component,
     expanding punned struct fields `{ oldName }` to `{ newShort := oldShort }` when renaming a
     structure field (`isStructField = true`) or `{ oldShort := newShort }` when renaming a non-field
     global value (`isStructField = false`). -/
-def collectEditsFromLocations (source : String) (fileMap : FileMap)
+def collectEditsFromLocations (environment : Environment) (source : String) (fileMap : FileMap)
     (locations : Array Lsp.RefInfo.Location) (oldShort newShort : String)
     (replaceAnyComponent : Bool) (punnedRanges : Std.HashSet (Nat × Nat) := {})
     (isStructField : Bool := false) : Array ByteEdit :=
@@ -477,7 +464,7 @@ def collectEditsFromLocations (source : String) (fileMap : FileMap)
     let (startByte, endByte) := locationToByteRange fileMap location
     if startByte < endByte && endByte ≤ source.utf8ByteSize then
       let slice := String.Pos.Raw.extract source ⟨startByte⟩ ⟨endByte⟩
-      if !isDottedIdentifierSlice slice then edits
+      if !isDottedIdentifierSlice environment slice then edits
       else
         let replaced? :=
           if replaceAnyComponent then replaceDottedComponent slice oldShort newShort
@@ -802,10 +789,9 @@ def collectSyntaxQuotationEdits (environment : Environment) (source filePath tar
           walkQuoted true (args[3]'h) acc
         else acc
       else
-        let kindStr := kind.toString
         let nowInQuot :=
-          if (kindStr.splitOn "antiquot").length > 1 then false
-          else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+          if syntaxIsAntiquot stx then false
+          else inQuot || syntaxIsQuot stx
         args.attach.foldl (fun current ⟨child, _⟩ => walkQuoted nowInQuot child current) acc
     | _ => acc
   termination_by sizeOf stx
@@ -1017,10 +1003,9 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
               walkApp true (args[3]'h) acc
             else acc
           else
-            let kindStr := kind.toString
             let nowInQuot :=
-              if (kindStr.splitOn "antiquot").length > 1 then false
-              else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+              if syntaxIsAntiquot stx then false
+              else inQuot || syntaxIsQuot stx
             let accWithArgs :=
               if kind == ``Parser.Term.app then
                 match args[0]?, args[1]? with
@@ -1086,13 +1071,13 @@ def structureCtorForField? (targetModule targetConst oldShort : String) : IO (Op
     is the number of dot-components after `targetConst` in the child's full constant name, replacing
     ONLY the component at index `parts.length - 1 - suffixLen` (preventing corruption of same-named
     ancestor or child components like `Expr.Expr.val` or `Foo.Foo`). -/
-def collectChildEditsFromLocations (source : String) (fileMap : FileMap)
+def collectChildEditsFromLocations (environment : Environment) (source : String) (fileMap : FileMap)
     (locations : Array (Lsp.RefInfo.Location × Nat)) (oldShort newShort : String) : Array ByteEdit :=
   locations.foldl (init := #[]) fun edits (location, suffixLen) =>
     let (startByte, endByte) := locationToByteRange fileMap location
     if startByte < endByte && endByte ≤ source.utf8ByteSize then
       let slice := String.Pos.Raw.extract source ⟨startByte⟩ ⟨endByte⟩
-      if !isDottedIdentifierSlice slice then edits
+      if !isDottedIdentifierSlice environment slice then edits
       else
         let parts := slice.splitOn "."
         if parts.length > suffixLen then
@@ -1158,8 +1143,8 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
           let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
           pure (collectPunnedStructFieldRanges cmds)
         else pure {}
-      let directEdits := collectEditsFromLocations source fileMap directLocs oldShort newShort false punnedRanges isStructField
-      let childEdits := collectChildEditsFromLocations source fileMap childLocs oldShort newShort
+      let directEdits := collectEditsFromLocations entryEnv source fileMap directLocs oldShort newShort false punnedRanges isStructField
+      let childEdits := collectChildEditsFromLocations entryEnv source fileMap childLocs oldShort newShort
       let nsEdits ←
         if !hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty then pure #[]
         else collectNamespaceCommandEdits entryEnv source entry.sourcePath targetConst oldShort newShort
@@ -1599,8 +1584,7 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
 
 /-- Collect `import <oldModule>` byte edits in `source` using Lean's real header parser. -/
 def collectModuleImportEditsInSource (source filePath oldModule newModule : String) : IO (Array ByteEdit) := do
-  let inputCtx := Parser.mkInputContext source filePath
-  let (header, _, _) ← Parser.parseHeader inputCtx
+  let header ← parseFileHeader source filePath
   let rec walk : Syntax → Array ByteEdit → Array ByteEdit
     | .ident (.original _ startPos _ endPos) _ _ _, acc =>
       let slice := String.Pos.Raw.extract source startPos endPos
@@ -1609,7 +1593,7 @@ def collectModuleImportEditsInSource (source filePath oldModule newModule : Stri
       else acc
     | .node _ _ args, acc => args.foldl (fun current child => walk child current) acc
     | _, acc => acc
-  return walk header.raw #[]
+  return walk header #[]
 
 /-- Collect all workspace `import <oldModule>` plans across `ileans`. -/
 def collectModuleImportPlans (ileans : Array LoadedModuleIlean)

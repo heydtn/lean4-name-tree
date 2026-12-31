@@ -1199,7 +1199,7 @@ def collectSyntaxCategoryEditsInSource (environment : Environment) (source fileP
           match args[1]? with
           | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
           | _ => acc
-        else if kind.toString == oldCat ++ ".quot" then
+        else if kind == Name.str oldCat.toName "quot" then
           match args[0]? with
           | some (Syntax.atom (.original _ s _ e) _) =>
             if String.Pos.Raw.extract source s e == s!"`({oldCat}|" then
@@ -1738,8 +1738,9 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   let mut seenSourceGlobals : Std.HashSet String := {}
   let mut seenSourceSyntaxCats : Std.HashSet String := {}
   let mut seenSourceLocals : Std.HashSet String := {}
+  let initEnv ← loadModuleEnvironmentCached "Init"
   for (rawTarget, newName) in pairs do
-    if !isValidLeanIdentifier newName then
+    if !isValidLeanIdentifier initEnv newName then
       IO.eprintln s!"[name-tree] Error: Invalid Lean identifier `{newName}`."
       return 1
     match ← resolveSemanticTarget ws.modules (parseTarget rawTarget) with
