@@ -194,15 +194,18 @@ def normalizeByteEdits (source : String) (edits : Array ByteEdit) : List ByteEdi
   termination_by xs.length
   coalescePunned (dedupExact sorted)
 
-/-- Merge multiple `FileRenamePlan`s targeting the same file into one plan per file. -/
+/-- Merge multiple `FileRenamePlan`s targeting the same file into one plan per file,
+    omitting any file whose merged edit array is empty. -/
 def mergeFileRenamePlans (plans : Array FileRenamePlan) : Array FileRenamePlan :=
   let grouped := plans.foldl (init := ({} : Std.HashMap String (Array ByteEdit))) fun acc plan =>
-    let existing := acc.getD plan.filePath #[]
-    acc.insert plan.filePath (existing ++ plan.edits)
+    if plan.edits.isEmpty then acc
+    else
+      let existing := acc.getD plan.filePath #[]
+      acc.insert plan.filePath (existing ++ plan.edits)
   let sortedPaths := (grouped.toList.map Prod.fst).mergeSort (· ≤ ·)
   sortedPaths.foldl (init := #[]) fun acc path =>
     match grouped.get? path with
-    | some edits => acc.push { filePath := path, edits }
+    | some edits => if edits.isEmpty then acc else acc.push { filePath := path, edits }
     | none => acc
 
 /-- Apply non-overlapping `edits` (sorted ascending) to `source` right-to-left using exact UTF-8
@@ -228,11 +231,19 @@ def locationToByteRange (fileMap : FileMap) (location : Lsp.RefInfo.Location) : 
 /-- Normalize a relative file/directory path by stripping repeated leading `"./"` prefixes
     (preserving `"."` for `"./"` / `"././"`) and repeated trailing `"/"` (when length > 1). -/
 def normalizeRelativePath (p : String) : String :=
+  let rec stripSlashes (fuel : Nat) (s : String) : String :=
+    match fuel with
+    | 0 => s
+    | remaining + 1 =>
+      if s.startsWith "/" then stripSlashes remaining (s.drop 1).toString
+      else s
   let rec stripLeading (fuel : Nat) (s : String) : String :=
     match fuel with
     | 0 => s
     | remaining + 1 =>
-      if s.startsWith "./" then stripLeading remaining (s.drop 2).toString
+      if s.startsWith "./" then
+        let rest := (s.drop 2).toString
+        stripLeading remaining (stripSlashes rest.length rest)
       else s
   let rec stripTrailing (fuel : Nat) (s : String) : String :=
     match fuel with
@@ -1137,6 +1148,7 @@ def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat)
               (groups, orphans.push (name, uLine, uStart, uEnd), keepUses)
             else (groups, orphans, keepUses)
           | _, _, _ => (groups, orphans, keepUses)
+        | "DEF" :: _ => (groups, orphans, false)
         | _ => (groups, orphans, keepUses)
   let sortedOrphans := orphans.toList.mergeSort (fun a b => a.2.2.1 ≤ b.2.2.1)
   sortedOrphans.foldl (init := groups) fun acc (orphanName, uLine, uStart, uEnd) =>

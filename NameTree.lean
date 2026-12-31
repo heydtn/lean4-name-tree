@@ -1183,10 +1183,10 @@ def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
         let modParts := (filePathToModuleName name).components.map Name.toString
         if name == selector || String.intercalate "." modParts == selector then [node]
         else
-          let nsPrefixes := children.filterMap fun child =>
+          let nsPrefixes := (children.filterMap fun child =>
             match child with
             | .mk .namespaceDecl nsName _ _ _ => some ((nsName.splitOn ".").filter (!·.isEmpty))
-            | _ => none
+            | _ => none).mergeSort fun a b => a.length ≥ b.length
           let strippedMod := if modParts.isPrefixOf activeParts then activeParts.drop modParts.length else activeParts
           let rec stripNsLoop (fuel : Nat) (cur : List String) : List String :=
             match fuel with
@@ -1682,14 +1682,18 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
   match resolved with
   | .syntaxCategory _ _ oldCat =>
+    if newName == oldCat then
+      return .ok (#[], none)
     let existingCats ← findSyntaxCategoryInWorkspace ws.modules none newName
-    if newName != oldCat && !existingCats.isEmpty && !vacatedGlobals.contains s!"syntax_cat:{newName}" then
+    if !existingCats.isEmpty && !vacatedGlobals.contains s!"syntax_cat:{newName}" then
       return .error s!"Collision: syntax category `{newName}` already exists."
     let plans ← collectSyntaxCategoryRenamePlans ws.modules oldCat newName
     if plans.isEmpty then
       return .error s!"No syntax category references found for `{oldCat}`."
     return .ok (plans, none)
   | .globalDecl _ modStr fullConst oldShort =>
+    if newName == oldShort then
+      return .ok (#[], none)
     if let some errMsg := findGlobalNameCollision? ws.modules modStr fullConst newName vacatedGlobals then
       return .error errMsg
     let plans ← collectGlobalRenamePlans ws.modules modStr fullConst oldShort newName
@@ -1711,11 +1715,14 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
             pure (namedArgs ++ attrSpecs)
           else pure #[]
         | none => pure #[]
-      return .ok (#[plan] ++ callerPlans, none)
+      let combined := if plan.edits.isEmpty then callerPlans else #[plan] ++ callerPlans
+      return .ok (combined, none)
   | .fileModule oldFilePath oldModName =>
     let newModName := String.intercalate "." ((oldModName.components.map Name.toString).dropLast ++ [newName])
     let newFilePath := String.intercalate "/" ((oldFilePath.splitOn "/").dropLast ++ [newName ++ ".lean"])
-    if newFilePath != oldFilePath && !vacatedFiles.contains newFilePath &&
+    if newFilePath == oldFilePath then
+      return .ok (#[], none)
+    if !vacatedFiles.contains newFilePath &&
         (← (newFilePath : System.FilePath).pathExists) then
       return .error s!"Collision: target file `{newFilePath}` already exists."
     let plans ← collectModuleImportPlans ws.modules oldModName.toString newModName
