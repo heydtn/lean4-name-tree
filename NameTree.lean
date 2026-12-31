@@ -1552,17 +1552,27 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
     (excludes : List String) (allowStale : Bool) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
   if let some code ← checkStaleIleans ws allowStale then return code
+  let emitPlanRefs (kindTag pluralLabel : String) (plans : Array FileRenamePlan) : IO Unit := do
+    for plan in plans do
+      if jsonOutput then
+        let source ← IO.FS.readFile plan.filePath
+        let fileMap := FileMap.ofString source
+        let normalized := normalizeByteEdits source plan.edits
+        for edit in normalized do
+          let pos := fileMap.toPosition ⟨edit.startByte⟩
+          let text := String.Pos.Raw.extract source ⟨edit.startByte⟩ ⟨edit.endByte⟩
+          IO.println s!"\{\"kind\": \"{kindTag}\", \"file\": \"{escapeJsonString plan.filePath}\", \"line\": {pos.line}, \"column\": {pos.column}, \"text\": \"{escapeJsonString text}\"}"
+      else
+        IO.println s!"{plan.filePath}: {plan.edits.size} {pluralLabel}"
   match ← resolveSemanticTarget ws.modules (parseTarget rawTarget) with
   | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
   | .ok (.fileModule _ modName) =>
     let plans ← collectModuleImportPlans ws.modules modName.toString modName.toString
-    for plan in plans do
-      IO.println s!"{plan.filePath}: {plan.edits.size} import(s)"
+    emitPlanRefs "import" "import(s)" plans
     return 0
   | .ok (.syntaxCategory _ _ oldCat) =>
     let plans ← collectSyntaxCategoryRenamePlans ws.modules oldCat oldCat
-    for plan in plans do
-      IO.println s!"{plan.filePath}: {plan.edits.size} syntax-category site(s)"
+    emitPlanRefs "syntax_cat" "syntax-category site(s)" plans
     return 0
   | .ok (.globalDecl _ modStr fullConst _) =>
     let sites ← collectGlobalReferenceSites ws.modules modStr fullConst
