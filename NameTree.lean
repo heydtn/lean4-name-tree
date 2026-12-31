@@ -1615,8 +1615,6 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
   | .globalDecl _ modStr fullConst oldShort =>
     if newName == oldShort then
       return .ok (#[], none)
-    if let some errMsg := findGlobalNameCollision? ws.modules modStr fullConst newName vacatedGlobals then
-      return .error errMsg
     let plans ← collectGlobalRenamePlans ws.modules modStr fullConst oldShort newName
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
@@ -1756,6 +1754,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   let mut claimedGlobals : Std.HashMap String String := {}
   let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
   let mut claimedFiles : Std.HashMap String String := {}
+  let mut batchGlobals : Array (Bool × String × String × String) := #[]
   let mut seenSourceFiles : Std.HashSet String := {}
   let mut seenSourceGlobals : Std.HashSet String := {}
   let mut seenSourceSyntaxCats : Std.HashSet String := {}
@@ -1780,27 +1779,15 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         claimedGlobals := claimedGlobals.insert s!"syntax_cat:{newName}" rawTarget
         if newName != oldCat then
           vacatedGlobals := vacatedGlobals.insert s!"syntax_cat:{oldCat}"
-      | .globalDecl _ modStr fullConst _ =>
+      | .globalDecl _ modStr fullConst oldShort =>
         let sourceKey := s!"{modStr}:{fullConst}"
         if seenSourceGlobals.contains sourceKey then
           IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of `{fullConst}`."
           return 1
         seenSourceGlobals := seenSourceGlobals.insert sourceKey
-        let newFull := renamedFullConstName fullConst newName
-        let isPriv := isPrivateTargetInIleans ws.modules modStr fullConst
-        let modClaimKey := s!"mod:{modStr}:{newFull}"
-        if let some prevTarget := claimedGlobals[modClaimKey]? then
-          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}` in module `{modStr}`."
-          return 1
-        claimedGlobals := claimedGlobals.insert modClaimKey rawTarget
-        if !isPriv then
-          let pubClaimKey := s!"pub:{newFull}"
-          if let some prevTarget := claimedGlobals[pubClaimKey]? then
-            IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}`."
-            return 1
-          claimedGlobals := claimedGlobals.insert pubClaimKey rawTarget
-        if newFull != fullConst then
-          vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
+        if newName != oldShort then
+          let isPriv := isPrivateTargetInIleans ws.modules modStr fullConst
+          batchGlobals := batchGlobals.push (isPriv, modStr, fullConst, newName)
       | .localBinder filePath _ sLine eLine oldLocal lineFilter _ excludedChildren =>
         let scopeKey := s!"{filePath}:{sLine}:{eLine}"
         let lineFilterKey :=
@@ -1840,6 +1827,9 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         if newFilePath != oldFilePath then
           vacatedFiles := vacatedFiles.insert oldFilePath
       resolvedPairs := resolvedPairs.push (resolved, newName)
+  if let some errMsg := findBatchGlobalCollisions? ws.modules batchGlobals then
+    IO.eprintln s!"[name-tree] Error: {errMsg}"
+    return 1
   let mut allPlans : Array FileRenamePlan := #[]
   let mut fileRenames : Array (String × String) := #[]
   for (resolved, newName) in resolvedPairs do

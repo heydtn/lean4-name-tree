@@ -898,69 +898,73 @@ def isPrivateTargetInIleans (ileans : Array LoadedModuleIlean)
     let hasPub := (e.ilean.references.get? (.const targetModule targetConst)).bind (·.definition?) |>.isSome
     hasPriv && !hasPub
 
-/-- Check if renaming `targetConst` to `newShort` collides with an existing declaration in `targetModule`
-    or any other workspace module (ignoring constants vacated in the same atomic batch). -/
-def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
-    (targetModule targetConst newShort : String)
-    (vacatedGlobals : Std.HashSet String := {}) : Option String :=
-  let newFull := renamedFullConstName targetConst newShort
-  if newFull == targetConst then none
+/-- Compute the composed post-batch user-facing constant name for `(cPriv, cMod, userConst)` under
+    all global renames `(rPriv, rMod, rFull, rNewShort)` in `batchGlobals`, applying every matching
+    prefix/exact rename at its exact dot-component index. -/
+def effectiveGlobalName (batchGlobals : Array (Bool × String × String × String))
+    (cPriv : Bool) (cMod userConst : String) : String :=
+  let parts := userConst.splitOn "."
+  let updated :=
+    batchGlobals.foldl (init := parts) fun curParts (rPriv, rMod, rFull, rNewShort) =>
+      let matchesName := userConst == rFull || userConst.startsWith (rFull ++ ".")
+      let matchesVis := if rPriv then cMod == rMod && cPriv else cMod == rMod || !cPriv
+      if matchesName && matchesVis then
+        let rParts := rFull.splitOn "."
+        if rParts.length > 0 && rParts.length ≤ curParts.length then
+          curParts.set (rParts.length - 1) rNewShort
+        else curParts
+      else curParts
+  String.intercalate "." updated
+
+/-- Check all composed post-batch global constant names across `ileans` for any intra-batch or
+    workspace collision (including parent+child batch renames, swaps, cycles, and `private` module
+    isolation). -/
+def findBatchGlobalCollisions? (ileans : Array LoadedModuleIlean)
+    (batchGlobals : Array (Bool × String × String × String)) : Option String :=
+  if batchGlobals.isEmpty then none
   else
-    let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
-    let childTargets : Array (Bool × String × String) :=
-      ileans.foldl (init := #[(isPrivateTarget, targetModule, newFull)]) fun acc entry =>
+    let allDefs : Array (Bool × String × String × String) :=
+      ileans.foldl (init := #[]) fun acc entry =>
         let entryMod := entry.ilean.module.toString
-        if isPrivateTarget && entryMod != targetModule then acc
+        entry.ilean.references.foldl (init := acc) fun innerAcc ident refInfo =>
+          match ident with
+          | .const modName constName =>
+            if modName == entryMod && refInfo.definition?.isSome then
+              let privPrefix := s!"_private.{entryMod}.0."
+              let isPriv := constName.startsWith privPrefix
+              let userConst :=
+                if isPriv then (constName.drop privPrefix.length).toString
+                else constName
+              let eff := effectiveGlobalName batchGlobals isPriv entryMod userConst
+              innerAcc.push (isPriv, entryMod, userConst, eff)
+            else innerAcc
+          | .fvar _ _ => innerAcc
+    let movedTargets : Std.HashSet String :=
+      allDefs.foldl (init := {}) fun acc (_, _, userConst, eff) =>
+        if eff != userConst then acc.insert eff else acc
+    let rec checkDefs (idx : Nat) (modSeen : Std.HashMap (String × String) String)
+        (pubSeen : Std.HashMap String (String × String)) : Option String :=
+      if h : idx < allDefs.size then
+        let (isPriv, entryMod, userConst, eff) := allDefs[idx]'h
+        if !movedTargets.contains eff then
+          checkDefs (idx + 1) modSeen pubSeen
         else
-          entry.ilean.references.foldl (init := acc) fun innerAcc ident refInfo =>
-            match ident with
-            | .const modName constName =>
-              if modName == entryMod && refInfo.definition?.isSome &&
-                  isChildOfIleanConstName constName modName targetConst &&
-                  (if isPrivateTarget then
-                     modName == targetModule && constName.startsWith s!"_private.{targetModule}.0."
-                   else
-                     modName == targetModule || !constName.startsWith s!"_private.{modName}.0.") then
-                let privPrefix := s!"_private.{modName}.0."
-                let isChildPriv := constName.startsWith privPrefix
-                let userChild :=
-                  if isChildPriv then (constName.drop privPrefix.length).toString
-                  else constName
-                if vacatedGlobals.contains s!"{modName}:{userChild}" then innerAcc
-                else
-                  let suffix := (userChild.drop (targetConst.length + 1)).toString
-                  innerAcc.push (isChildPriv, modName, newFull ++ "." ++ suffix)
-              else innerAcc
-            | .fvar _ _ => innerAcc
-    ileans.foldl (init := none) fun found entry =>
-      match found with
-      | some msg => some msg
-      | none =>
-        let entryMod := entry.ilean.module.toString
-        entry.ilean.references.foldl (init := none) fun innerFound ident refInfo =>
-          match innerFound with
-          | some msg => some msg
+          match modSeen[(entryMod, eff)]? with
+          | some prev =>
+            some s!"Collision: `{eff}` in module `{entryMod}` is claimed by both `{prev}` and `{userConst}`."
           | none =>
-            match ident with
-            | .const modName constName =>
-              if modName == entryMod && refInfo.definition?.isSome then
-                childTargets.findSome? fun (candPriv, candMod, candFull) =>
-                  let collidesSameMod :=
-                    entryMod == candMod &&
-                      matchesIleanConstName constName candMod candFull &&
-                      !vacatedGlobals.contains s!"{entryMod}:{candFull}"
-                  let collidesOtherMod :=
-                    !candPriv &&
-                      entryMod != candMod &&
-                      constName == candFull &&
-                      !vacatedGlobals.contains s!"{entryMod}:{candFull}"
-                  if collidesSameMod then
-                    some s!"Collision: `{candFull}` already exists in module `{candMod}`."
-                  else if collidesOtherMod then
-                    some s!"Collision: `{candFull}` already exists in workspace module `{entryMod}`."
-                  else none
-              else none
-            | .fvar _ _ => none
+            let nextModSeen := modSeen.insert (entryMod, eff) userConst
+            if !isPriv then
+              match pubSeen[eff]? with
+              | some (prevMod, prevUser) =>
+                some s!"Collision: `{eff}` is claimed by both `{prevUser}` (module `{prevMod}`) and `{userConst}` (module `{entryMod}`)."
+              | none =>
+                checkDefs (idx + 1) nextModSeen (pubSeen.insert eff (entryMod, userConst))
+            else
+              checkDefs (idx + 1) nextModSeen pubSeen
+      else none
+    termination_by allDefs.size - idx
+    checkDefs 0 {} {}
 
 /-- Collect `(kind := <ident>)` edits inside `macro_rules` / `elab_rules` commands using Lean's
     real `Parser.parseCommand` `Syntax` AST with active `ScopeStack`, `open` set, and `in` scoping. -/
