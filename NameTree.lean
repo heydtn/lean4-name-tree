@@ -1217,121 +1217,105 @@ inductive ResolvedTarget where
       (parentConst? : Option (String × String) := none)
   | fileModule (oldFilePath : String) (oldModuleName : Name)
 
-/-- Find all workspace modules declaring `declare_syntax_cat <categoryName>` outside comments/strings. -/
-def findSyntaxCategoryInWorkspace (ileans : Array LoadedModuleIlean) (fileHint? : Option String)
+/-- Find all workspace modules declaring `declare_syntax_cat <categoryName>` using Lean's real
+    `Parser.parseCommand` AST. -/
+unsafe def findSyntaxCategoryInWorkspace (ileans : Array LoadedModuleIlean) (fileHint? : Option String)
     (categoryName : String) : IO (Array (String × String × Nat)) := do
   let mut hits : Array (String × String × Nat) := #[]
   for entry in ileans do
     let fileOk := match fileHint? with | none => true | some f => entry.sourcePath == f
     if fileOk then
       let source ← IO.FS.readFile entry.sourcePath
-      let cleaned := stripLeanCommentsAndStrings source
-      let mut lineNumber := 1
-      for line in cleaned.splitOn "\n" do
-        let tokens := tokenizeSimpleCode line
-        if tokens.take 2 == ["declare_syntax_cat", categoryName] then
-          hits := hits.push (entry.sourcePath, entry.ilean.module.toString, lineNumber)
-        lineNumber := lineNumber + 1
+      if (source.splitOn "declare_syntax_cat").length > 1 && (source.splitOn categoryName).length > 1 then
+        let fileMap := FileMap.ofString source
+        let env ← loadModuleEnvironmentCached entry.ilean.module.toString
+        let cmds ← parseFileCommandsCached env source entry.sourcePath
+        let rec findCat : Syntax → Array Nat → Array Nat
+          | .node _ kind args, acc =>
+            let acc' :=
+              if kind == ``Parser.Command.syntaxCat then
+                match args[2]? with
+                | some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
+                  if String.Pos.Raw.extract source startPos endPos == categoryName then
+                    acc.push (fileMap.toPosition startPos).line
+                  else acc
+                | _ => acc
+              else acc
+            args.foldl (fun current child => findCat child current) acc'
+          | _, acc => acc
+        for ln in cmds.foldl (fun acc cmd => findCat cmd acc) #[] do
+          hits := hits.push (entry.sourcePath, entry.ilean.module.toString, ln)
   return hits
 
-/-- Collect comment/string-safe `ByteEdit`s for renaming a `declare_syntax_cat` identifier across
-    `declare_syntax_cat`, `syntax` rules, `` `(<cat>| ...) ``, antiquotations `$x:<cat>`, and `` `<cat> ``. -/
-def collectSyntaxCategoryEditsInSource (source oldCat newCat : String) : Array ByteEdit :=
-  let bytes := source.toUTF8
-  let isIdentByte (b : UInt8) : Bool :=
-    let c := Char.ofNat b.toNat
-    c.isAlphanum || c == '_' || c == '\'' || c == '?' || c == '!'
-  let rec endOfIdent (bytes : ByteArray) (k : Nat) : Nat :=
-    if hk : k < bytes.size then
-      if isIdentByte (bytes[k]'hk) then endOfIdent bytes (k + 1) else k
-    else k
-  termination_by bytes.size - k
-  let rec scan (bytes : ByteArray) (pos : Nat) (blockDepth : Nat) (inLine inString inSyntaxDecl : Bool)
-      (lineStart : Nat) (acc : Array ByteEdit) : Array ByteEdit :=
-    if h : pos < bytes.size then
-      let b := bytes[pos]'h
-      if inLine then
-        if b == '\n'.toNat.toUInt8 then scan bytes (pos + 1) 0 false false inSyntaxDecl (pos + 1) acc
-        else scan bytes (pos + 1) 0 true false inSyntaxDecl lineStart acc
-      else if blockDepth > 0 then
-        if hNext : pos + 1 < bytes.size then
-          let bNext := bytes[pos + 1]'hNext
-          if b == '/'.toNat.toUInt8 && bNext == '-'.toNat.toUInt8 then
-            scan bytes (pos + 2) (blockDepth + 1) false false inSyntaxDecl lineStart acc
-          else if b == '-'.toNat.toUInt8 && bNext == '/'.toNat.toUInt8 then
-            scan bytes (pos + 2) (blockDepth - 1) false false inSyntaxDecl lineStart acc
-          else if b == '\n'.toNat.toUInt8 then
-            scan bytes (pos + 1) blockDepth false false inSyntaxDecl (pos + 1) acc
-          else scan bytes (pos + 1) blockDepth false false inSyntaxDecl lineStart acc
-        else if b == '\n'.toNat.toUInt8 then
-          scan bytes (pos + 1) blockDepth false false inSyntaxDecl (pos + 1) acc
-        else scan bytes (pos + 1) blockDepth false false inSyntaxDecl lineStart acc
-      else if inString then
-        if b == '\\'.toNat.toUInt8 && pos + 1 < bytes.size then scan bytes (pos + 2) 0 false true inSyntaxDecl lineStart acc
-        else if b == '"'.toNat.toUInt8 then scan bytes (pos + 1) 0 false false inSyntaxDecl lineStart acc
-        else if b == '\n'.toNat.toUInt8 then scan bytes (pos + 1) 0 false true inSyntaxDecl (pos + 1) acc
-        else scan bytes (pos + 1) 0 false true inSyntaxDecl lineStart acc
-      else if b == '"'.toNat.toUInt8 then
-        scan bytes (pos + 1) 0 false true inSyntaxDecl lineStart acc
-      else if b == '\n'.toNat.toUInt8 then
-        let nextLineStart := pos + 1
-        let nextInSyntax :=
-          if hN : nextLineStart < bytes.size then
-            let nb := bytes[nextLineStart]'hN
-            if nb == ' '.toNat.toUInt8 || nb == '\t'.toNat.toUInt8 then inSyntaxDecl
-            else false
-          else false
-        scan bytes nextLineStart 0 false false nextInSyntax nextLineStart acc
-      else if isIdentByte b then
-        let rawStop := endOfIdent bytes (pos + 1)
-        let stop := max rawStop (pos + 1)
-        let word := String.Pos.Raw.extract source ⟨pos⟩ ⟨stop⟩
-        let linePrefix := (String.Pos.Raw.extract source ⟨lineStart⟩ ⟨pos⟩).trimAsciiStart.toString
-        let startsSyntax :=
-          (pos == lineStart && (word == "syntax" || word == "declare_syntax_cat")) ||
-          linePrefix.startsWith "declare_syntax_cat" ||
-          linePrefix.startsWith "syntax" ||
-          linePrefix.startsWith "local syntax" ||
-          linePrefix.startsWith "scoped syntax"
-        let activeSyntaxDecl := inSyntaxDecl || startsSyntax
-        let nextAcc :=
-          if word == oldCat then
-            let prevByte? : Option UInt8 := if hPrev : pos > 0 then some (bytes[pos - 1]'(by omega)) else none
-            let prev2Byte? : Option UInt8 := if hPrev2 : pos > 1 then some (bytes[pos - 2]'(by omega)) else none
-            let nextByte? : Option UInt8 := if hStop : stop < bytes.size then some (bytes[stop]'hStop) else none
-            let inSyntaxContext :=
-              activeSyntaxDecl ||
-              prevByte? == some ':'.toNat.toUInt8 ||
-              prevByte? == some '`'.toNat.toUInt8 ||
-              (prev2Byte? == some '`'.toNat.toUInt8 && prevByte? == some '('.toNat.toUInt8 && nextByte? == some '|'.toNat.toUInt8)
-            if inSyntaxContext then
-              acc.push { startByte := pos, endByte := stop, replacement := newCat }
-            else acc
-          else acc
-        scan bytes stop 0 false false activeSyntaxDecl lineStart nextAcc
-      else if hNext : pos + 1 < bytes.size then
-        let bNext := bytes[pos + 1]'hNext
-        if b == '-'.toNat.toUInt8 && bNext == '-'.toNat.toUInt8 then
-          scan bytes (pos + 2) 0 true false inSyntaxDecl lineStart acc
-        else if b == '/'.toNat.toUInt8 && bNext == '-'.toNat.toUInt8 then
-          scan bytes (pos + 2) 1 false false inSyntaxDecl lineStart acc
-        else
-          scan bytes (pos + 1) 0 false false inSyntaxDecl lineStart acc
-      else
-        scan bytes (pos + 1) 0 false false inSyntaxDecl lineStart acc
+/-- Collect `ByteEdit`s for renaming a `declare_syntax_cat` identifier across `declare_syntax_cat`,
+    `syntax` rules, `` `(<cat>| ...) ``, antiquotations `$x:<cat>`, and `` `<cat> `` using Lean's
+    real `Parser.parseCommand` `Syntax` AST. -/
+def collectSyntaxCategoryEditsInSource (environment : Environment) (source filePath oldCat newCat : String) :
+    IO (Array ByteEdit) := do
+  if (source.splitOn oldCat).length ≤ 1 then
+    return #[]
+  let cmds ← parseFileCommandsCached environment source filePath
+  let pushIfMatch (startPos endPos : String.Pos.Raw) (acc : Array ByteEdit) : Array ByteEdit :=
+    if String.Pos.Raw.extract source startPos endPos == oldCat then
+      acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement := newCat }
     else acc
-  termination_by bytes.size - pos
-  scan bytes 0 0 false false false 0 #[]
+  let rec walk : Syntax → Array ByteEdit → Array ByteEdit
+    | .node _ kind args, acc =>
+      let acc' :=
+        if kind == ``Parser.Command.syntaxCat then
+          match args[2]? with
+          | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+          | _ => acc
+        else if kind == ``Parser.Command.syntax then
+          match args.back? with
+          | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+          | _ => acc
+        else if kind == ``Parser.Syntax.cat then
+          match args[0]? with
+          | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+          | _ => acc
+        else if kind == ``Parser.Term.dynamicQuot then
+          match args[1]? with
+          | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+          | _ => acc
+        else if kind.toString == oldCat ++ ".quot" then
+          match args[0]? with
+          | some (Syntax.atom (.original _ s _ e) _) =>
+            if String.Pos.Raw.extract source s e == s!"`({oldCat}|" then
+              acc.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := s!"`({newCat}|" }
+            else acc
+          | _ => acc
+        else if kind == `antiquotName then
+          match args[1]? with
+          | some (Syntax.atom (.original _ s _ e) _) => pushIfMatch s e acc
+          | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+          | _ => acc
+        else if kind == ``Parser.Term.quotedName then
+          match args[0]? with
+          | some nameNode =>
+            match nameNode.getArgs[0]? with
+            | some (Syntax.atom (.original _ s _ e) _) =>
+              if String.Pos.Raw.extract source s e == "`" ++ oldCat then
+                acc.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := "`" ++ newCat }
+              else acc
+            | _ => acc
+          | none => acc
+        else acc
+      args.foldl (fun current child => walk child current) acc'
+    | _, acc => acc
+  return cmds.foldl (fun acc cmd => walk cmd acc) #[]
 
 /-- Collect cross-file `FileRenamePlan`s for renaming a `declare_syntax_cat` identifier. -/
-def collectSyntaxCategoryRenamePlans (ileans : Array LoadedModuleIlean) (oldCat newCat : String) :
+unsafe def collectSyntaxCategoryRenamePlans (ileans : Array LoadedModuleIlean) (oldCat newCat : String) :
     IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
   for entry in ileans do
     let source ← IO.FS.readFile entry.sourcePath
-    let edits := collectSyntaxCategoryEditsInSource source oldCat newCat
-    if !edits.isEmpty then
-      plans := plans.push { filePath := entry.sourcePath, edits }
+    if (source.splitOn oldCat).length > 1 then
+      let env ← loadModuleEnvironmentCached entry.ilean.module.toString
+      let edits ← collectSyntaxCategoryEditsInSource env source entry.sourcePath oldCat newCat
+      if !edits.isEmpty then
+        plans := plans.push { filePath := entry.sourcePath, edits }
   return plans
 
 /-- Strip `_private.<Mod>.0.` prefix from a raw `.ilean` constant name string. -/
@@ -1386,7 +1370,7 @@ def findGlobalCandidatesInIleans (ileans : Array LoadedModuleIlean)
     - `<file.lean>` → `.fileModule`
     - `<decl>` (`.` hierarchy) → `.globalDecl` (type, def, theorem, field, ctor, `where`-helper)
     - `<decl>#<local>[@<line>]` → `.localBinder` strictly inside `<decl>` -/
-def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTarget) :
+unsafe def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTarget) :
     IO (Except String ResolvedTarget) := do
   match target.fileHint?, target.symbol?, target.localBinder? with
   | some filePath, none, none =>
@@ -1583,7 +1567,7 @@ def executeListCommand (rawTarget : String) (jsonOutput : Bool) : IO UInt32 := d
     return 0
 
 /-- Execute `name-tree refs [--json] <target>`. -/
-def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
+unsafe def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
     (excludes : List String) (allowStale : Bool) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
   if let some code ← checkStaleIleans ws allowStale then return code
@@ -1620,12 +1604,8 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
           IO.println s!"[{tag}] {site.filePath}:{site.line}:{site.column}: `{site.text}`"
       return 0
 
-/-- Per-process cache of imported `Environment`s keyed by module name string, so `--batch`
-    global renames touching many declarations in the same module import it only once. -/
-initialize modEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
-
 /-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
-def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
+unsafe def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
     (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Std.HashSet String))
     (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
@@ -1641,15 +1621,7 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
   | .globalDecl _ modStr fullConst oldShort =>
     if let some errMsg := findGlobalNameCollision? ws.modules modStr fullConst newName vacatedGlobals then
       return .error errMsg
-    let cachedEnvs ← modEnvCache.get
-    let env ← match cachedEnvs[modStr]? with
-      | some e => pure e
-      | none =>
-        let searchPaths ← discoverLeanSearchPaths
-        initSearchPath (← findSysroot) searchPaths
-        let loaded ← importModules #[{ module := modStr.toName, importAll := true }] {} (loadExts := false) (level := .private)
-        modEnvCache.modify fun m => m.insert modStr loaded
-        pure loaded
+    let env ← loadModuleEnvironmentCached modStr
     let plans ← collectGlobalRenamePlans env ws.modules modStr fullConst oldShort newName
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
@@ -1754,7 +1726,7 @@ def executeUndoCommand : IO UInt32 := do
 
 /-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass,
     checking intra-batch and cross-module workspace collisions before planning or writing edits. -/
-def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
+unsafe def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     (excludes : List String) (allowStale : Bool) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
   if let some code ← checkStaleIleans ws allowStale then return code
@@ -1841,7 +1813,8 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
 end NameTree
 
 open NameTree in
-def main (arguments : List String) : IO UInt32 := do
+unsafe def main (arguments : List String) : IO UInt32 := do
+  Lean.enableInitializersExecution
   match parseArguments arguments with
   | .error message =>
     IO.eprintln s!"[name-tree] Error: {message}"
