@@ -865,6 +865,17 @@ def renamedFullConstName (targetConst newShort : String) : String :=
   | [] => newShort
   | _ :: revPrefix => String.intercalate "." (revPrefix.reverse ++ [newShort])
 
+/-- Return `true` iff `targetConst` in `targetModule` is defined exclusively as a `private`
+    declaration in `ileans`. -/
+def isPrivateTargetInIleans (ileans : Array LoadedModuleIlean)
+    (targetModule targetConst : String) : Bool :=
+  match ileans.find? fun e => e.ilean.module.toString == targetModule with
+  | none => false
+  | some e =>
+    let hasPriv := (e.ilean.references.get? (.const targetModule s!"_private.{targetModule}.0.{targetConst}")).bind (·.definition?) |>.isSome
+    let hasPub := (e.ilean.references.get? (.const targetModule targetConst)).bind (·.definition?) |>.isSome
+    hasPriv && !hasPub
+
 /-- Check if renaming `targetConst` to `newShort` collides with an existing declaration in `targetModule`
     or any other workspace module (ignoring constants vacated in the same atomic batch). -/
 def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
@@ -873,6 +884,7 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
   let newFull := renamedFullConstName targetConst newShort
   if newFull == targetConst then none
   else
+    let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
     ileans.foldl (init := none) fun found entry =>
       match found with
       | some msg => some msg
@@ -890,7 +902,8 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
                     matchesIleanConstName constName targetModule newFull &&
                     !vacatedGlobals.contains s!"{entryMod}:{newFull}"
                 let collidesOtherMod :=
-                  entryMod != targetModule &&
+                  !isPrivateTarget &&
+                    entryMod != targetModule &&
                     constName == newFull &&
                     !vacatedGlobals.contains s!"{entryMod}:{newFull}"
                 if collidesSameMod then
@@ -1140,13 +1153,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
   let ctorOpt ← structureCtorForField? targetModule targetConst oldShort
   let isStructField := ctorOpt.isSome
   let targetPartsLen := (targetConst.splitOn ".").length
-  let isPrivateTarget : Bool :=
-    match ileans.find? fun e => e.ilean.module.toString == targetModule with
-    | none => false
-    | some e =>
-      let hasPriv := (e.ilean.references.get? (.const targetModule s!"_private.{targetModule}.0.{targetConst}")).bind (·.definition?) |>.isSome
-      let hasPub := (e.ilean.references.get? (.const targetModule targetConst)).bind (·.definition?) |>.isSome
-      hasPriv && !hasPub
+  let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
   for entry in ileans do
     if isPrivateTarget && entry.ilean.module.toString != targetModule then
       continue
@@ -1159,7 +1166,10 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
           if let some defLoc := refInfo.definition? then directLocs := directLocs.push defLoc
           directLocs := directLocs ++ refInfo.usages
         else if isChildOfIleanConstName constName modName targetConst &&
-            (modName == targetModule || !constName.startsWith s!"_private.{modName}.0.") then
+            (if isPrivateTarget then
+               modName == targetModule && constName.startsWith s!"_private.{targetModule}.0."
+             else
+               modName == targetModule || !constName.startsWith s!"_private.{modName}.0.") then
           let privPrefix := s!"_private.{modName}.0."
           let userChild :=
             if constName.startsWith privPrefix then (constName.drop privPrefix.length).toString
