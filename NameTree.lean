@@ -906,25 +906,24 @@ def buildInductiveChildren (environment : Environment)
         none
     parameterNodes ++ constructorNodes
 
-/-- Parse a `namespace <Name>` declaration on a single non-comment line, if present. -/
-def parseNamespaceLine? (lineNumber : Nat) (line : String) : Option (Nat × String × TreeNode) :=
-  let trimmed := line.trimAsciiStart.toString
-  if trimmed.startsWith "namespace " then
-    let remainder := (trimmed.drop 10).trimAsciiStart.toString
-    let namePart := (remainder.takeWhile fun character =>
-      isIdentifierCharacter character || character == '.').toString
-    if namePart.isEmpty then none
-    else some (lineNumber, namePart, TreeNode.mk .namespaceDecl namePart lineNumber [])
-  else
-    none
-
-/-- Extract `namespace <Name>` declarations from non-comment source lines with 1-based line numbers. -/
-def extractNamespaceEntries (source : SourceLines) : Array (Nat × String × TreeNode) :=
-  let lines := source.lines
-  Fin.foldl lines.size (fun entries index =>
-    match parseNamespaceLine? (index.val + 1) lines[index] with
-    | some entry => entries.push entry
-    | none => entries) #[]
+/-- Extract `namespace <Name>` declarations from parsed `Lean.Parser.Command.namespace` AST nodes. -/
+def extractNamespaceEntriesFromAst (sourceText : String) (cmds : Array Syntax) :
+    Array (Nat × String × TreeNode) :=
+  let fileMap := FileMap.ofString sourceText
+  let rec walk : Syntax → Array (Nat × String × TreeNode) → Array (Nat × String × TreeNode)
+    | .node _ kind args, acc =>
+      let acc' :=
+        if kind == ``Parser.Command.namespace then
+          match args[1]? with
+          | some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
+            let namePart := String.Pos.Raw.extract sourceText startPos endPos
+            let lineNumber := (fileMap.toPosition startPos).line
+            acc.push (lineNumber, namePart, TreeNode.mk .namespaceDecl namePart lineNumber [])
+          | _ => acc
+        else acc
+      args.foldl (fun current child => walk child current) acc'
+    | _, acc => acc
+  cmds.foldl (fun acc cmd => walk cmd acc) #[]
 
 /-- Deduplicate `<anonymous>` entries that share the same `(lineNumber, nodeKindLabel)`. -/
 def deduplicateAnonymousEntries :
@@ -943,11 +942,12 @@ def deduplicateAnonymousEntries :
 /-- Build the top-to-bottom `TreeNode` for a single compiled module file, keeping ONLY declarations
     and binders that directly appear in the `.lean` source. -/
 def buildFileTree (environment : Environment) (instanceNames : Std.HashSet Name)
-    (filePath : String) (sourceText : String) (moduleName : Name) : TreeNode :=
+    (filePath : String) (sourceText : String) (moduleName : Name)
+    (parsedCommands : Array Syntax := #[]) : TreeNode :=
   let cleanSource : SourceLines := ⟨((stripLeanCommentsAndStrings sourceText).splitOn "\n").toArray⟩
   let moduleDeclarations := collectModuleDeclarations environment moduleName
   let ownedNames := collectStructureOwnedNames environment moduleDeclarations
-  let namespaceEntries := extractNamespaceEntries cleanSource
+  let namespaceEntries := extractNamespaceEntriesFromAst sourceText parsedCommands
   let rawEntries := moduleDeclarations.foldl (init := namespaceEntries) fun accumulator (declarationName, constantInfo) =>
     if isCompilerAuxiliaryName environment declarationName || ownedNames.contains declarationName then
       accumulator
@@ -1050,7 +1050,8 @@ def materializeTree (environment : Environment) (instanceNames : Std.HashSet Nam
     FileSystemEntry → IO TreeNode
   | .file path moduleName => do
     let sourceText ← IO.FS.readFile path
-    return buildFileTree environment instanceNames path sourceText moduleName
+    let parsedCmds ← parseFileCommandsCached environment sourceText path
+    return buildFileTree environment instanceNames path sourceText moduleName parsedCmds
   | .folder path children => do
     let childNodes ← materializeList environment instanceNames children
     return TreeNode.mk .folder path 0 childNodes
@@ -1270,6 +1271,17 @@ def collectSyntaxCategoryEditsInSource (environment : Environment) (source fileP
           match args.back? with
           | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
           | _ => acc
+        else if kind == ``Parser.Command.macroTail || kind == ``Parser.Command.elabTail then
+          match args[1]? with
+          | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+          | _ => acc
+        else if kind == ``Parser.Command.elab_rules then
+          match args[5]? with
+          | some optCat =>
+            match optCat.getArgs[1]? with
+            | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
+            | _ => acc
+          | none => acc
         else if kind == ``Parser.Syntax.cat then
           match args[0]? with
           | some (Syntax.ident (.original _ s _ e) _ _ _) => pushIfMatch s e acc
@@ -1395,7 +1407,17 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
           let dr? := e.ilean.decls.get? parentFull <|>
             e.ilean.decls.get? s!"_private.{modStr}.0.{parentFull}"
           match dr? with
-          | some dr => (dr.range.start.line + 1, dr.range.end.line + 1)
+          | some dr =>
+            let rawStart := dr.range.start.line + 1
+            let rawEnd := dr.range.end.line + 1
+            -- Trim before the first nested `where` helper so outer-decl local renames do not
+            -- collide with binders inside `parentFull.<whereHelper>`.
+            let trimmedEnd := e.ilean.decls.foldl (init := rawEnd) fun best k childDr =>
+              if isChildOfIleanConstName k modStr parentFull then
+                let childStart := childDr.range.start.line + 1
+                if childStart > rawStart && childStart - 1 < best then childStart - 1 else best
+              else best
+            (rawStart, trimmedEnd)
           | none =>
             -- Fallback when `ilean.decls` omits a declaration (e.g. `@[expose]` in `module` files):
             -- bound the declaration from `defLine` to the line before the next declaration in `e`.
@@ -1550,7 +1572,8 @@ def executeListCommand (rawTarget : String) (jsonOutput : Bool) : IO UInt32 := d
     initSearchPath (← findSysroot) searchPaths
     let moduleNames := collectModuleNames entry #[]
     let imports := moduleNames.map fun m => ({ module := m, importAll := true } : Import)
-    let environment ← importModules imports {} (loadExts := false) (level := .private)
+    (← enableInitRef.get)
+    let environment ← importModules imports {} (loadExts := true) (level := .private)
     let fullTree ← materializeTree environment (collectInstanceNames environment) entry
     let effectiveSelector? :=
       match selector?, parsed.localBinder? with
@@ -1621,8 +1644,7 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
   | .globalDecl _ modStr fullConst oldShort =>
     if let some errMsg := findGlobalNameCollision? ws.modules modStr fullConst newName vacatedGlobals then
       return .error errMsg
-    let env ← loadModuleEnvironmentCached modStr
-    let plans ← collectGlobalRenamePlans env ws.modules modStr fullConst oldShort newName
+    let plans ← collectGlobalRenamePlans ws.modules modStr fullConst oldShort newName
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
     return .ok (plans, none)
@@ -1631,12 +1653,17 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
     let vacatedLocals := vacatedLocalsMap.getD scopeKey {}
     match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter vacatedLocals with
     | .error msg => return .error msg
-    | .ok plan =>
-      let namedArgPlans ←
+    | .ok (plan, isSigParam) =>
+      let callerPlans ←
         match parentConst? with
-        | some (pMod, pConst) => collectNamedArgCallPlans ws.modules pMod pConst oldLocal newName
+        | some (pMod, pConst) =>
+          if isSigParam then
+            let namedArgs ← collectNamedArgCallPlans ws.modules pMod pConst oldLocal newName
+            let attrSpecs ← collectAttributeSpecializePlans ws.modules pMod pConst oldLocal newName
+            pure (namedArgs ++ attrSpecs)
+          else pure #[]
         | none => pure #[]
-      return .ok (#[plan] ++ namedArgPlans, none)
+      return .ok (#[plan] ++ callerPlans, none)
   | .fileModule oldFilePath oldModName =>
     let newModName := String.intercalate "." ((oldModName.components.map Name.toString).dropLast ++ [newName])
     let newFilePath := String.intercalate "/" ((oldFilePath.splitOn "/").dropLast ++ [newName ++ ".lean"])
