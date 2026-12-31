@@ -1588,7 +1588,7 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
 /-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
 def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
     (vacatedGlobals : Std.HashSet String)
-    (vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × String × LocalLineFilter)))
+    (vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × Array (Nat × Nat) × String × String × LocalLineFilter)))
     (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
   match resolved with
@@ -1741,7 +1741,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   if let some code ← checkStaleIleans ws allowStale then return code
   let mut resolvedPairs : Array (ResolvedTarget × String) := #[]
   let mut vacatedGlobals : Std.HashSet String := {}
-  let mut vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × String × LocalLineFilter)) := {}
+  let mut vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × Array (Nat × Nat) × String × String × LocalLineFilter)) := {}
   let mut vacatedFiles : Std.HashSet String := {}
   let mut claimedGlobals : Std.HashMap String String := {}
   let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
@@ -1783,7 +1783,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         claimedGlobals := claimedGlobals.insert newFull rawTarget
         if newFull != fullConst then
           vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
-      | .localBinder filePath _ sLine eLine oldLocal lineFilter _ _ =>
+      | .localBinder filePath _ sLine eLine oldLocal lineFilter _ excludedChildren =>
         let scopeKey := s!"{filePath}:{sLine}:{eLine}"
         let lineFilterKey :=
           match lineFilter with
@@ -1808,7 +1808,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         claimedLocals := claimedLocals.insert claimKey (rawTarget, oldLocal, lineFilter)
         if newName != oldLocal then
           let existing := vacatedLocalsByFile.getD filePath #[]
-          vacatedLocalsByFile := vacatedLocalsByFile.insert filePath (existing.push (sLine, eLine, oldLocal, lineFilter))
+          vacatedLocalsByFile := vacatedLocalsByFile.insert filePath (existing.push (sLine, eLine, excludedChildren, oldLocal, newName, lineFilter))
       | .fileModule oldFilePath _ =>
         if seenSourceFiles.contains oldFilePath then
           IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of source file `{oldFilePath}`."
