@@ -1583,6 +1583,18 @@ def hasSignatureParameterInDecl (environment : Environment) (source filePath : S
               | none => false
             else false
           | none => false
+        else if kind == ``Parser.Command.ctor then
+          if nodeStartsAtDeclLine stx || (args[3]?.map nodeStartsAtDeclLine |>.getD false) then
+            match args[4]? with
+            | some optSig => sigContainsSelected optSig
+            | none => false
+          else false
+        else if kind == ``Parser.Command.structSimpleBinder then
+          if nodeStartsAtDeclLine stx || (args[1]?.map nodeStartsAtDeclLine |>.getD false) then
+            match args[2]? with
+            | some optSig => sigContainsSelected optSig
+            | none => false
+          else false
         else false
       here || args.foldl (fun found child => found || check child) false
     | _ => false
