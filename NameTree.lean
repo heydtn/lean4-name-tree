@@ -1787,10 +1787,18 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
           return 1
         seenSourceGlobals := seenSourceGlobals.insert sourceKey
         let newFull := renamedFullConstName fullConst newName
-        if let some prevTarget := claimedGlobals[newFull]? then
-          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}`."
+        let isPriv := isPrivateTargetInIleans ws.modules modStr fullConst
+        let modClaimKey := s!"mod:{modStr}:{newFull}"
+        if let some prevTarget := claimedGlobals[modClaimKey]? then
+          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}` in module `{modStr}`."
           return 1
-        claimedGlobals := claimedGlobals.insert newFull rawTarget
+        claimedGlobals := claimedGlobals.insert modClaimKey rawTarget
+        if !isPriv then
+          let pubClaimKey := s!"pub:{newFull}"
+          if let some prevTarget := claimedGlobals[pubClaimKey]? then
+            IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}`."
+            return 1
+          claimedGlobals := claimedGlobals.insert pubClaimKey rawTarget
         if newFull != fullConst then
           vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
       | .localBinder filePath _ sLine eLine oldLocal lineFilter _ excludedChildren =>

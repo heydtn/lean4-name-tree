@@ -617,7 +617,8 @@ def addOpenedNamespaceIdent (source : String) (stack : ScopeStack)
     scoped to `scopeDepth stack`. -/
 def stepOpenNamespaces (source : String) (stack : ScopeStack)
     (opened : List (Nat × List String)) (stx : Syntax) : List (Nat × List String) :=
-  if stx.getKind != ``Parser.Command.open && stx.getKind != ``Parser.Term.open then opened
+  if stx.getKind != ``Parser.Command.open && stx.getKind != ``Parser.Term.open &&
+      stx.getKind != ``Parser.Tactic.open then opened
   else
     match stx.getArgs[1]? with
     | some openDecl =>
@@ -712,7 +713,7 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
         let nowInQuot :=
           if syntaxIsAntiquot stx then false
           else inQuot || syntaxIsQuot stx
-        if !nowInQuot && kind == ``Parser.Term.open then
+        if !nowInQuot && (kind == ``Parser.Term.open || kind == ``Parser.Tactic.open) then
           let (nextOpened, acc') :=
             match args[1]? with
             | some openDecl => checkOpenDecl stack opened openDecl acc
