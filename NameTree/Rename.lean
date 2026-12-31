@@ -608,12 +608,7 @@ def stepOpenNamespaces (source : String) (stack : ScopeStack)
         match openDecl.getArgs[0]? with
         | some idList => idList.getArgs.foldl (addOpenedNamespaceIdent source stack) opened
         | none => opened
-      else if k == ``Parser.Command.openScoped then
-        match openDecl.getArgs[1]? with
-        | some idList => idList.getArgs.foldl (addOpenedNamespaceIdent source stack) opened
-        | none => opened
-      else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
-              k == ``Parser.Command.openRenaming then
+      else if k == ``Parser.Command.openHiding then
         match openDecl.getArgs[0]? with
         | some nsId => addOpenedNamespaceIdent source stack opened nsId
         | none => opened
@@ -669,18 +664,22 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
     else if k == ``Parser.Command.openScoped then
       match openDecl.getArgs[1]? with
       | some idList =>
-        idList.getArgs.foldl (init := (opened, acc)) fun (curOpened, curAcc) idStx =>
-          let nextAcc := checkNsIdent stack curOpened false idStx curAcc
-          let nextOpened := addOpenedNamespaceIdent source stack curOpened idStx
-          (nextOpened, nextAcc)
+        let nextAcc := idList.getArgs.foldl (init := acc) fun curAcc idStx =>
+          checkNsIdent stack opened false idStx curAcc
+        (opened, nextAcc)
       | none => (opened, acc)
-    else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
-            k == ``Parser.Command.openRenaming then
+    else if k == ``Parser.Command.openHiding then
       match openDecl.getArgs[0]? with
       | some nsId =>
         let nextAcc := checkNsIdent stack opened false nsId acc
         let nextOpened := addOpenedNamespaceIdent source stack opened nsId
         (nextOpened, nextAcc)
+      | none => (opened, acc)
+    else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openRenaming then
+      match openDecl.getArgs[0]? with
+      | some nsId =>
+        let nextAcc := checkNsIdent stack opened false nsId acc
+        (opened, nextAcc)
       | none => (opened, acc)
     else (opened, acc)
   let rec walkTermOpens (stack : ScopeStack) (opened : List (Nat × List String))
@@ -1562,6 +1561,26 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
       if newLocal == oldLocal then
         return .ok ({ filePath, edits := #[] }, false)
       let source ← IO.FS.readFile filePath
+      let fileMap := FileMap.ofString source
+      if let some cachedOutput := (← localFVarFileCache.get)[filePath]? then
+        let allGroups := parseLocalFVarOutput cachedOutput 0 1000000000 #[]
+        let crossCapture := allGroups.any fun g =>
+          if g.name != newLocal || isGroupVacated g then false
+          else
+            let capturedInChild := excludedChildRanges.any fun (cStart, cEnd) =>
+              cStart ≤ g.defLine && g.defLine ≤ cEnd &&
+                selected.any fun sel => sel.usages.any fun (uStart, _) =>
+                  let uLine := (fileMap.toPosition ⟨uStart⟩).line
+                  cStart ≤ uLine && uLine ≤ cEnd
+            let capturesOuter :=
+              selected.any (fun sel => g.defStart < sel.defStart) &&
+              g.defLine ≤ declStartLine &&
+              g.usages.any fun (uStart, _) =>
+                let uLine := (fileMap.toPosition ⟨uStart⟩).line
+                declStartLine ≤ uLine && uLine ≤ declEndLine
+            capturedInChild || capturesOuter
+        if crossCapture then
+          return .error s!"Collision: renaming `{oldLocal}` to `{newLocal}` in `{filePath}` would capture a binder across a `where`/`let rec` boundary."
       let env ← loadModuleEnvironmentCached moduleName.toString
       let punnedRanges ←
         if source.contains '{' then

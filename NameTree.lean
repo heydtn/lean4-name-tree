@@ -506,9 +506,9 @@ def extractProofLocalBindersFromAst (nodes : Array Syntax) : Array String :=
     | some slot => collectAstPatternBinders slot acc
     | none => acc
   let rec walk : Syntax → Array String → Array String
-    | .node _ kind args, acc =>
+    | stx@(.node _ kind args), acc =>
       if kind == ``Parser.Command.declSig || kind == ``Parser.Command.optDeclSig ||
-         kind == ``Parser.Command.declModifiers || kind == ``Parser.Term.quot then
+         kind == ``Parser.Command.declModifiers || syntaxIsQuot stx then
         acc
       else
         let acc' :=
@@ -813,17 +813,19 @@ def extractNamespaceEntriesFromAst (sourceText : String) (cmds : Array Syntax) :
     Array (Nat × String × TreeNode) :=
   let fileMap := FileMap.ofString sourceText
   let rec walk : Syntax → Array (Nat × String × TreeNode) → Array (Nat × String × TreeNode)
-    | .node _ kind args, acc =>
-      let acc' :=
-        if kind == ``Parser.Command.namespace then
-          match args[1]? with
-          | some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
-            let namePart := String.Pos.Raw.extract sourceText startPos endPos
-            let lineNumber := (fileMap.toPosition startPos).line
-            acc.push (lineNumber, namePart, TreeNode.mk .namespaceDecl namePart lineNumber [])
-          | _ => acc
-        else acc
-      args.foldl (fun current child => walk child current) acc'
+    | stx@(.node _ kind args), acc =>
+      if syntaxIsQuot stx then acc
+      else
+        let acc' :=
+          if kind == ``Parser.Command.namespace then
+            match args[1]? with
+            | some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
+              let namePart := String.Pos.Raw.extract sourceText startPos endPos
+              let lineNumber := (fileMap.toPosition startPos).line
+              acc.push (lineNumber, namePart, TreeNode.mk .namespaceDecl namePart lineNumber [])
+            | _ => acc
+          else acc
+        args.foldl (fun current child => walk child current) acc'
     | _, acc => acc
   cmds.foldl (fun acc cmd => walk cmd acc) #[]
 
@@ -1141,17 +1143,19 @@ def findSyntaxCategoryInWorkspace (ileans : Array LoadedModuleIlean) (fileHint? 
         let env ← loadModuleEnvironmentCached entry.ilean.module.toString
         let cmds ← parseFileCommandsCached env source entry.sourcePath
         let rec findCat : Syntax → Array Nat → Array Nat
-          | .node _ kind args, acc =>
-            let acc' :=
-              if kind == ``Parser.Command.syntaxCat then
-                match args[2]? with
-                | some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
-                  if String.Pos.Raw.extract source startPos endPos == categoryName then
-                    acc.push (fileMap.toPosition startPos).line
-                  else acc
-                | _ => acc
-              else acc
-            args.foldl (fun current child => findCat child current) acc'
+          | stx@(.node _ kind args), acc =>
+            if syntaxIsQuot stx then acc
+            else
+              let acc' :=
+                if kind == ``Parser.Command.syntaxCat then
+                  match args[2]? with
+                  | some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
+                    if String.Pos.Raw.extract source startPos endPos == categoryName then
+                      acc.push (fileMap.toPosition startPos).line
+                    else acc
+                  | _ => acc
+                else acc
+              args.foldl (fun current child => findCat child current) acc'
           | _, acc => acc
         for ln in cmds.foldl (fun acc cmd => findCat cmd acc) #[] do
           hits := hits.push (entry.sourcePath, entry.ilean.module.toString, ln)
@@ -1512,7 +1516,9 @@ def executeListCommand (rawTarget : String) (jsonOutput : Bool) : IO UInt32 := d
         if h : hits.size > 0 then
           pure ((hits[0]'(by omega)).1, some sym)
         else
-          pure (rawTarget, none)
+          match ws.modules.find? fun e => e.ilean.module.toString == sym with
+          | some entry => pure (entry.sourcePath, none)
+          | none => pure (rawTarget, none)
   let rootPath : System.FilePath := rootFilePath
   if !(← rootPath.pathExists) then
     IO.eprintln s!"[name-tree] Could not resolve `{rawTarget}` as a file, folder, or workspace symbol."
