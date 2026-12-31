@@ -1260,7 +1260,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       let fileMap := FileMap.ofString source
       let entryEnv ← loadModuleEnvironmentCached entryMod
       let punnedRanges ←
-        if !directLocs.isEmpty && source.contains '{' then
+        if !directLocs.isEmpty && (source.contains '{' || (source.splitOn "where").length > 1) then
           let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
           let rawPunned := collectPunnedStructFieldRanges cmds
           if isStructField then pure rawPunned
@@ -1728,7 +1728,7 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
           return .error s!"Collision: renaming `{oldLocal}` to `{newLocal}` in `{filePath}` would capture a binder across a `where`/`let rec` boundary."
       let env ← loadModuleEnvironmentCached moduleName.toString
       let punnedRanges ←
-        if source.contains '{' && !constUsageRanges.isEmpty then
+        if (source.contains '{' || (source.splitOn "where").length > 1) && !constUsageRanges.isEmpty then
           let cmds ← parseFileCommandsCached env source filePath
           let rawPunned := collectPunnedStructFieldRanges cmds
           pure (rawPunned.fold (init := ({} : Std.HashSet (Nat × Nat))) fun acc rng => if constUsageRanges.contains rng then acc.insert rng else acc)
