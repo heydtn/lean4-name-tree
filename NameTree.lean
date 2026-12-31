@@ -112,142 +112,152 @@ where
     | .str parent component, accumulator => go parent (component :: accumulator)
     | .num parent index, accumulator => go parent (toString index :: accumulator)
 
-/-- Return `true` iff `character` can appear inside a Lean identifier token (excluding Unicode
-    delimiters/operators like `⟨`, `⟩`, `→`, `≤`, `∈`). -/
-def isIdentifierCharacter (character : Char) : Bool :=
-  let code := character.val
-  character.isAlphanum || character == '_' || character == '\'' || character == '?' ||
-    character == '!' ||
-    (0x0370 ≤ code && code ≤ 0x03FF) || -- Greek letters (α, β, σ, τ, ...)
-    (0x2070 ≤ code && code ≤ 0x209F) || -- Superscripts & subscripts (₀, ₁, ₂, ...)
-    (0x00B2 ≤ code && code ≤ 0x00B9)    -- ², ³, ¹
+/-- Compute the inclusive 1-based `(startLine, endLine)` of a parsed `Syntax` node via `fileMap`. -/
+def syntaxLineRange? (fileMap : FileMap) (stx : Syntax) : Option (Nat × Nat) :=
+  match stx.getPos?, stx.getTailPos? with
+  | some startPos, some endPos =>
+    some ((fileMap.toPosition startPos).line, (fileMap.toPosition endPos).line)
+  | _, _ => none
 
-/-- Return `true` iff `character` can appear inside a dotted Lean identifier (`Foo.bar`). -/
-def isDottedIdentifierCharacter (character : Char) : Bool :=
-  isIdentifierCharacter character || character == '.'
+/-- Collect nested `where`-clause `letRecDecl` AST entries inside `stx`. -/
+def collectLetRecAstEntries (fileMap : FileMap) :
+    Syntax → Array (Nat × Nat × Syntax) → Array (Nat × Nat × Syntax)
+  | stx@(.node _ kind args), acc =>
+    let acc' :=
+      if kind == ``Parser.Term.letRecDecl then
+        match syntaxLineRange? fileMap stx with
+        | some (s, e) => acc.push (s, e, stx)
+        | none => acc
+      else acc
+    args.foldl (fun cur child => collectLetRecAstEntries fileMap child cur) acc'
+  | _, acc => acc
 
-/-- Strip `--` line comments, nested `/- ... -/` block comments, and `"..."` string literals
-    from `text` (preserving newlines). -/
-def stripLeanCommentsAndStrings (text : String) : String :=
-  let rec scan (remaining : List Char) (blockDepth : Nat) (inLineComment inString prevWasIdent : Bool)
-      (accumulator : List Char) : String :=
-    if inLineComment then
-      match remaining with
-      | [] => String.ofList accumulator.reverse
-      | '\n' :: rest => scan rest 0 false false false ('\n' :: accumulator)
-      | _ :: rest => scan rest 0 true false false accumulator
-    else if blockDepth > 0 then
-      match remaining with
-      | [] => String.ofList accumulator.reverse
-      | '/' :: '-' :: tail => scan tail (blockDepth + 1) false false false accumulator
-      | '-' :: '/' :: tail => scan tail (blockDepth - 1) false false false (' ' :: accumulator)
-      | '\n' :: rest => scan rest blockDepth false false false ('\n' :: accumulator)
-      | _ :: rest => scan rest blockDepth false false false accumulator
-    else if inString then
-      match remaining with
-      | [] => String.ofList accumulator.reverse
-      | '\\' :: _ :: tail => scan tail 0 false true false accumulator
-      | '"' :: rest => scan rest 0 false false false (' ' :: accumulator)
-      | '\n' :: rest => scan rest 0 false true false ('\n' :: accumulator)
-      | _ :: rest => scan rest 0 false true false accumulator
+/-- Index all declaration-level `Syntax` nodes in `cmds` by `(startLine, endLine, stx)`,
+    unwrapping `Command.in` and `Command.mutual` wrappers and indexing nested `letRecDecl`s. -/
+def collectDeclAstEntries (fileMap : FileMap) (cmds : Array Syntax) : Array (Nat × Nat × Syntax) :=
+  let rec visitCmd (stx : Syntax) (acc : Array (Nat × Nat × Syntax)) : Array (Nat × Nat × Syntax) :=
+    match stx with
+    | .node _ kind args =>
+      if kind == ``Parser.Command.in then
+        if h : 2 < args.size then visitCmd (args[2]'h) acc else acc
+      else if kind == ``Parser.Command.mutual then
+        if h : 1 < args.size then
+          match hNode : args[1]'h with
+          | Syntax.node _ _ decls =>
+            let _ := hNode
+            decls.attach.foldl (fun cur ⟨d, _⟩ => visitCmd d cur) acc
+          | _ => acc
+        else acc
+      else
+        let withSelf :=
+          match syntaxLineRange? fileMap stx with
+          | some (s, e) => acc.push (s, e, stx)
+          | none => acc
+        collectLetRecAstEntries fileMap stx withSelf
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+      simp_wf; omega
+    · have h1 := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+      have h2 := Array.sizeOf_lt_of_mem ‹_›
+      simp_wf; rw [hNode] at h1; simp at h1; omega
+  cmds.foldl (fun acc cmd => visitCmd cmd acc) #[]
+
+/-- Find the tightest parsed `Syntax` AST node(s) matching `[startLine..endLine]`. -/
+def findDeclAstNodes (entries : Array (Nat × Nat × Syntax)) (startLine endLine : Nat) : Array Syntax :=
+  if startLine == 0 then
+    #[]
+  else
+    let overlapping := entries.filter fun (s, e, _) => s ≤ endLine && startLine ≤ e
+    let containing := overlapping.filter fun (s, e, _) => s ≤ startLine && endLine ≤ e
+    if h : containing.size > 0 then
+      let best := containing.foldl (init := containing[0]'h) fun cur cand =>
+        if (cand.2.1 - cand.1) < (cur.2.1 - cur.1) then cand else cur
+      #[best.2.2]
     else
-      match remaining with
-      | [] => String.ofList accumulator.reverse
-      | '-' :: '-' :: tail => scan tail 0 true false false (' ' :: accumulator)
-      | '/' :: '-' :: tail => scan tail 1 false false false (' ' :: accumulator)
-      | '\'' :: '\\' :: c :: '\'' :: tail =>
-        if !prevWasIdent then scan tail 0 false false false (' ' :: accumulator)
-        else scan ('\\' :: c :: '\'' :: tail) 0 false false true ('\'' :: accumulator)
-      | '\'' :: c :: '\'' :: tail =>
-        if !prevWasIdent then scan tail 0 false false false (' ' :: accumulator)
-        else scan (c :: '\'' :: tail) 0 false false true ('\'' :: accumulator)
-      | '"' :: rest => scan rest 0 false true false (' ' :: accumulator)
-      | character :: rest => scan rest 0 false false (isIdentifierCharacter character) (character :: accumulator)
-  termination_by remaining.length
-  scan text.toList 0 false false false []
+      overlapping.map fun entry => entry.2.2
 
-/-- Extract all identifier tokens appearing in `text` into a `Std.HashSet String`. -/
-def extractIdentifierTokens (text : String) : Std.HashSet String :=
-  let rec scan (remaining : List Char) (current : List Char) (tokens : Std.HashSet String) :
-      Std.HashSet String :=
-    match remaining with
-    | [] =>
-      if current.isEmpty then tokens else tokens.insert (String.ofList current.reverse)
-    | character :: rest =>
-      if isIdentifierCharacter character then
-        scan rest (character :: current) tokens
+theorem findDeclAstNodes_zero_empty (entries : Array (Nat × Nat × Syntax)) (endLine : Nat) :
+    findDeclAstNodes entries 0 endLine = #[] := by
+  simp [findDeclAstNodes]
+
+/-- Collect all identifier component names appearing in `nodes` directly from `.ident` AST nodes. -/
+def collectAstSpanTokens (nodes : Array Syntax) : Std.HashSet String :=
+  let rec walk : Syntax → Std.HashSet String → Std.HashSet String
+    | .ident _ _ val _, acc =>
+      if val.isAnonymous then acc
+      else (nameComponents val.eraseMacroScopes).foldl (fun s comp => s.insert comp) acc
+    | .node _ _ args, acc => args.foldl (fun cur child => walk child cur) acc
+    | _, acc => acc
+  nodes.foldl (fun acc stx => walk stx acc) {}
+
+/-- Collect non-projection identifier names from `nodes` (skipping `Term.dotIdent`, `Term.proj`
+    field names, and dotted suffixes of `a.b` identifiers). -/
+def collectAstBinderTokens (nodes : Array Syntax) : Std.HashSet String :=
+  let rec walk (stx : Syntax) (acc : Std.HashSet String) : Std.HashSet String :=
+    match stx with
+    | .ident _ _ val _ =>
+      if val.isAnonymous then acc
       else
-        let updated := if current.isEmpty then tokens else tokens.insert (String.ofList current.reverse)
-        scan rest [] updated
-  scan text.toList [] {}
+        match nameComponents val.eraseMacroScopes with
+        | first :: _ => acc.insert first
+        | [] => acc
+    | .node _ kind args =>
+      if kind == ``Parser.Term.dotIdent then acc
+      else if kind == ``Parser.Term.proj then
+        if h : 0 < args.size then walk (args[0]'h) acc else acc
+      else args.attach.foldl (fun cur ⟨child, _⟩ => walk child cur) acc
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+      simp_wf; omega
+    · have := Array.sizeOf_lt_of_mem ‹_›
+      simp_wf; omega
+  nodes.foldl (fun acc stx => walk stx acc) {}
 
-/-- Extract all identifier tokens appearing in `text` that are NOT immediately preceded by `.`
-    (excluding field projections like `row.first` and dot-notation constructors like `.w32`). -/
-def extractNonProjectionIdentifierTokens (text : String) : Std.HashSet String :=
-  let rec scan (remaining : List Char) (current : List Char) (startedAfterDot : Bool)
-      (previousWasDot : Bool) (tokens : Std.HashSet String) : Std.HashSet String :=
-    match remaining with
-    | [] =>
-      if current.isEmpty || startedAfterDot then tokens
-      else tokens.insert (String.ofList current.reverse)
-    | character :: rest =>
-      if isIdentifierCharacter character then
-        let nextStartedAfterDot := if current.isEmpty then previousWasDot else startedAfterDot
-        scan rest (character :: current) nextStartedAfterDot false tokens
+/-- Collect full dotted identifier names from declaration-name AST slots (`declId`, `letId`,
+    `syntaxCat`, `initialize`, `namedName`), falling back to all `.ident`s for custom macros. -/
+def collectAstHeaderDottedTokens (nodes : Array Syntax) : Std.HashSet String :=
+  let insertIdent (stx : Syntax) (acc : Std.HashSet String) : Std.HashSet String :=
+    match stx with
+    | .ident _ rawVal val _ =>
+      if val.isAnonymous then acc
       else
-        let updated :=
-          if current.isEmpty || startedAfterDot then tokens
-          else tokens.insert (String.ofList current.reverse)
-        scan rest [] false (character == '.') updated
-  scan text.toList [] false false {}
-
-/-- Extract all dotted identifier tokens (`Foo.bar` and `bar`) appearing in `text`. -/
-def extractDottedIdentifierTokens (text : String) : Std.HashSet String :=
-  let rec scan (remaining : List Char) (current : List Char) (tokens : Std.HashSet String) :
-      Std.HashSet String :=
-    match remaining with
-    | [] =>
-      if current.isEmpty then tokens else tokens.insert (String.ofList current.reverse)
-    | character :: rest =>
-      if isDottedIdentifierCharacter character then
-        scan rest (character :: current) tokens
+        let withVal := acc.insert val.eraseMacroScopes.toString
+        let raw := rawVal.toString
+        if raw.isEmpty then withVal else withVal.insert raw
+    | _ => acc
+  let rec walkAll : Syntax → Std.HashSet String → Std.HashSet String
+    | stx@(.ident _ _ _ _), acc => insertIdent stx acc
+    | .node _ _ args, acc => args.foldl (fun cur child => walkAll child cur) acc
+    | _, acc => acc
+  let rec walkHeader : Syntax → Std.HashSet String → Std.HashSet String
+    | .node _ kind args, acc =>
+      if kind == ``Parser.Command.declId || kind == ``Parser.Term.letId then
+        match args[0]? with
+        | some idStx => insertIdent idStx acc
+        | none => acc
+      else if kind == ``Parser.Command.syntaxCat then
+        match args[2]? with
+        | some idStx => insertIdent idStx acc
+        | none => acc
+      else if kind == ``Parser.Command.initialize then
+        match args[2]? with
+        | some slot => walkAll slot acc
+        | none => acc
+      else if kind == ``Parser.Command.namedName then
+        walkAll (.node .none kind args) acc
+      else if kind == ``Parser.Command.declValSimple || kind == ``Parser.Command.declValEqns ||
+              kind == ``Parser.Command.whereStructInst then
+        acc
       else
-        let updated := if current.isEmpty then tokens else tokens.insert (String.ofList current.reverse)
-        scan rest [] updated
-  scan text.toList [] {}
-
-/-- Extract the declaration header prefix from stripped code (stopping before `:=`, `where`, or top-level `|`). -/
-def extractDeclarationHeader (cleanCode : String) : String :=
-  let rec scan (remaining : List Char) (parenDepth braceDepth bracketDepth : Nat)
-      (previousWasIdentifier : Bool) (accumulator : List Char) : String :=
-    if parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 then
-      match remaining with
-      | [] => String.ofList accumulator.reverse
-      | ':' :: '=' :: _ => String.ofList accumulator.reverse
-      | '|' :: '|' :: tail => scan tail parenDepth braceDepth bracketDepth false ('|' :: '|' :: accumulator)
-      | '|' :: _ => String.ofList accumulator.reverse
-      | 'w' :: 'h' :: 'e' :: 'r' :: 'e' :: [] =>
-        if !previousWasIdentifier then String.ofList accumulator.reverse
-        else scan ['h', 'e', 'r', 'e'] parenDepth braceDepth bracketDepth true ('w' :: accumulator)
-      | 'w' :: 'h' :: 'e' :: 'r' :: 'e' :: nextChar :: tail =>
-        if !previousWasIdentifier && !isIdentifierCharacter nextChar then String.ofList accumulator.reverse
-        else scan ('h' :: 'e' :: 'r' :: 'e' :: nextChar :: tail) parenDepth braceDepth bracketDepth true ('w' :: accumulator)
-      | '(' :: tail => scan tail (parenDepth + 1) braceDepth bracketDepth false ('(' :: accumulator)
-      | '{' :: tail => scan tail parenDepth (braceDepth + 1) bracketDepth false ('{' :: accumulator)
-      | '[' :: tail => scan tail parenDepth braceDepth (bracketDepth + 1) false ('[' :: accumulator)
-      | ch :: tail => scan tail parenDepth braceDepth bracketDepth (isIdentifierCharacter ch) (ch :: accumulator)
-    else
-      match remaining with
-      | [] => String.ofList accumulator.reverse
-      | '(' :: rest => scan rest (parenDepth + 1) braceDepth bracketDepth false ('(' :: accumulator)
-      | ')' :: rest => scan rest (parenDepth - 1) braceDepth bracketDepth false (')' :: accumulator)
-      | '{' :: rest => scan rest parenDepth (braceDepth + 1) bracketDepth false ('{' :: accumulator)
-      | '}' :: rest => scan rest parenDepth (braceDepth - 1) bracketDepth false ('}' :: accumulator)
-      | '[' :: rest => scan rest parenDepth braceDepth (bracketDepth + 1) false ('[' :: accumulator)
-      | ']' :: rest => scan rest parenDepth braceDepth (bracketDepth - 1) false (']' :: accumulator)
-      | character :: rest => scan rest parenDepth braceDepth bracketDepth (isIdentifierCharacter character) (character :: accumulator)
-  termination_by remaining.length
-  scan cleanCode.toList 0 0 0 false []
+        args.foldl (fun cur child => walkHeader child cur) acc
+    | _, acc => acc
+  let fromHeader := nodes.foldl (fun acc stx => walkHeader stx acc) {}
+  if !fromHeader.isEmpty then fromHeader
+  else nodes.foldl (fun acc stx => walkAll stx acc) {}
 
 /-- Extract the exact declaration name as written in the `.lean` source header: the longest dotted
     suffix of `userName` (e.g. `AggOutput.empty` vs `empty`) appearing as a whole token in the header. -/
@@ -453,219 +463,88 @@ def collectLocalVariables : Expr → Array String → Array String
   | .proj _ _ inner, accumulator => collectLocalVariables inner accumulator
   | _, accumulator => accumulator
 
-/-- Tokenize non-comment Lean code into whitespace/punctuation-delimited tokens, preserving `\n`
-    as a statement-boundary token so tactic binder scanners (`intro`, `rintro`, `rcases`) stop at line ends. -/
-def tokenizeSimpleCode (cleanCode : String) : List String :=
-  let rec scan (remaining : List Char) (current : List Char) (accumulator : List String) : List String :=
-    match remaining with
-    | [] =>
-      let final := if current.isEmpty then accumulator else String.ofList current.reverse :: accumulator
-      final.reverse
-    | character :: rest =>
-      if isIdentifierCharacter character then
-        scan rest (character :: current) accumulator
-      else if character == '\n' then
-        let updated := if current.isEmpty then accumulator else String.ofList current.reverse :: accumulator
-        scan rest [] ("\n" :: updated)
-      else if character.isWhitespace then
-        let updated := if current.isEmpty then accumulator else String.ofList current.reverse :: accumulator
-        scan rest [] updated
+/-- Push a single-component user binder identifier from a parsed `.ident` `Name`. -/
+def pushBinderIdent (val : Name) (acc : Array String) : Array String :=
+  if val.isAnonymous then acc
+  else
+    let name := val.eraseMacroScopes.toString
+    if name.isEmpty || name == "_" || name == "rfl" || name.contains '.' then acc
+    else pushUnique acc name
+
+theorem pushBinderIdent_anonymous (acc : Array String) :
+    pushBinderIdent .anonymous acc = acc := by
+  simp [pushBinderIdent, Name.isAnonymous]
+
+/-- Collect local binder identifiers from a pattern or binder AST subtree (`letPatDecl`,
+    `matchAlt` patterns, `basicFun` binders, `intro`/`intros`/`funext`, `doPatDecl`, `doForDecl`). -/
+def collectAstPatternBinders (stx : Syntax) (acc : Array String) : Array String :=
+  match stx with
+  | .ident _ _ val _ => pushBinderIdent val acc
+  | .node _ kind args =>
+    if kind == ``Parser.Term.dotIdent || kind == ``Parser.Term.proj ||
+       kind == ``Parser.Term.typeSpec then
+      acc
+    else if kind == ``Parser.Term.typeAscription || kind == ``Parser.Term.explicitBinder ||
+            kind == ``Parser.Term.implicitBinder || kind == ``Parser.Term.strictImplicitBinder ||
+            kind == ``Parser.Term.instBinder || kind == ``Parser.Term.app then
+      if h : 1 < args.size then collectAstPatternBinders (args[1]'h) acc else acc
+    else
+      args.attach.foldl (fun cur ⟨child, _⟩ => collectAstPatternBinders child cur) acc
+  | _ => acc
+termination_by sizeOf stx
+decreasing_by
+  · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+    simp_wf; omega
+  · have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf; omega
+
+/-- Walk real Lean `Parser.Tactic.*` and `Parser.Term.*` binder AST nodes to extract all
+    user-authored local binder names in a declaration's body/proof. -/
+def extractProofLocalBindersFromAst (nodes : Array Syntax) : Array String :=
+  let collectSlot (args : Array Syntax) (idx : Nat) (acc : Array String) : Array String :=
+    match args[idx]? with
+    | some slot => collectAstPatternBinders slot acc
+    | none => acc
+  let rec walk : Syntax → Array String → Array String
+    | .node _ kind args, acc =>
+      if kind == ``Parser.Command.declSig || kind == ``Parser.Command.optDeclSig ||
+         kind == ``Parser.Command.declModifiers || kind == ``Parser.Term.quot then
+        acc
       else
-        let updated := if current.isEmpty then accumulator else String.ofList current.reverse :: accumulator
-        scan rest [] (String.singleton character :: updated)
-  scan cleanCode.toList [] []
+        let acc' :=
+          if kind == ``Lean.binderIdent || kind == ``Parser.Tactic.rcasesPat.one ||
+             kind == ``Parser.Term.letPatDecl || kind == ``Parser.Term.sufficesDecl ||
+             kind == ``Parser.Term.basicFun || kind == ``Parser.Term.doIdDecl ||
+             kind == ``Parser.Term.doPatDecl then
+            collectSlot args 0 acc
+          else if kind == ``Parser.Term.letIdDecl then
+            collectSlot args 1 (collectSlot args 0 acc)
+          else if kind == ``Parser.Tactic.intro || kind == ``Parser.Tactic.intros ||
+                  kind == `tacticFunext___ || kind == `«tacticBy_cases_:_» ||
+                  kind == ``Parser.Term.matchAlt || kind == ``Parser.Term.doForDecl then
+            collectSlot args 1 acc
+          else if kind == ``Parser.Tactic.inductionAltLHS || kind == ``Parser.Tactic.injection then
+            collectSlot args 2 acc
+          else if kind == ``Parser.Tactic.generalizeArg then
+            collectSlot args 3 (collectSlot args 0 acc)
+          else if kind == ``Parser.Term.structInstField then
+            match args[1]? with
+            | some rhs => collectSlot rhs.getArgs 0 acc
+            | none => acc
+          else acc
+        args.foldl (fun cur child => walk child cur) acc'
+    | _, acc => acc
+  nodes.foldl (fun acc stx => walk stx acc) #[]
 
-/-- Return `true` iff `token` is a plausible user binder identifier (not a Lean keyword or punctuation). -/
-def isPlausibleLocalBinderToken (token : String) : Bool :=
-  match token.toList with
-  | [] => false
-  | first :: _ =>
-    (first.isAlpha || first == '_') && token != "_" &&
-    token != "by" && token != "in" && token != "do" && token != "fun" &&
-    token != "let" && token != "have" && token != "mut" && token != "rec" &&
-    token != "if" && token != "then" && token != "else" && token != "match" &&
-    token != "with" && token != "where" && token != "return" && token != "for" &&
-    token != "true" && token != "false" && token != "sorry" && token != "rfl" &&
-    token != "mk" && token != "nil" && token != "cons" && token != "none" &&
-    token != "some" && token != "zero" && token != "succ" && token != "inl" &&
-    token != "inr" && token != "isTrue" && token != "isFalse" &&
-    token != "and" && token != "or" && token != "not" &&
-    token != "rfl" && token != "by_cases" && token != "cases" && token != "induction" &&
-    token != "intro" && token != "rintro" && token != "rcases" && token != "obtain" &&
-    token != "rw" && token != "simp" && token != "exact" && token != "apply" &&
-    token != "omega" && token != "unfold" && token != "show" && token != "dsimp" &&
-    token != "split" && token != "subst" && token != "constructor" && token != "refine" &&
-    token != "trivial" && token != "decide" && token != "bv_decide" && token != "change" &&
-    token != "conv" && token != "at" && token != "only"
-
-/-- Return `true` iff `tokens` contains adjacent `first`, `second` before the next `\n`. -/
-def hasTokenPairOnLine (first second : String) : List String → Bool
-  | [] => false
-  | "\n" :: _ => false
-  | a :: b :: rest => (a == first && b == second) || hasTokenPairOnLine first second (b :: rest)
-  | _ :: rest => hasTokenPairOnLine first second rest
-
-/-- Scanner mode for `extractProofLocalBinders`. -/
-inductive ProofBinderScanMode where
-  | normal
-  | untilArrow
-  | untilNewline
-  | untilAssign
-  | matchArm
-  | skipToWith
-  | whereParams
-  deriving DecidableEq
-
-/-- Step state for `extractProofLocalBinders`. -/
-structure ProofScanState where
-  remaining : List String
-  mode : ProofBinderScanMode
-  atLineStart : Bool
-  afterWhere : Bool
-  accumulator : Array String
-
-/-- Step `extractProofLocalBinders` in `.untilArrow`, `.untilNewline`, `.untilAssign`, or `.whereParams`. -/
-def stepProofScanDelimited (state : ProofScanState) : ProofScanState :=
-  match state.mode, state.remaining with
-  | .untilArrow, "=" :: ">" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .untilArrow, "\n" :: tail => { state with remaining := tail, mode := .normal, atLineStart := true }
-  | .untilArrow, ":" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .untilArrow, token :: rest =>
-    if token == "(" || token == ")" || token == "{" || token == "}" || token == "⟨" || token == "⟩" || token == "," then
-      { state with remaining := rest, atLineStart := false }
-    else if isPlausibleLocalBinderToken token then
-      { state with remaining := rest, atLineStart := false, accumulator := pushUnique state.accumulator token }
-    else
-      { state with remaining := rest, mode := .normal, atLineStart := false }
-  | .untilNewline, "\n" :: tail => { state with remaining := tail, mode := .normal, atLineStart := true }
-  | .untilNewline, ";" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .untilNewline, token :: rest =>
-    if token == "⟨" || token == "⟩" || token == "," || token == "|" || token == "(" || token == ")" ||
-        token == "_" || token == "-" || token == "rfl" then
-      { state with remaining := rest, atLineStart := false }
-    else if isPlausibleLocalBinderToken token then
-      { state with remaining := rest, atLineStart := false, accumulator := pushUnique state.accumulator token }
-    else
-      { state with mode := .normal, atLineStart := false }
-  | .untilAssign, ":" :: "=" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .untilAssign, ":" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .untilAssign, "\n" :: tail => { state with remaining := tail, mode := .normal, atLineStart := true }
-  | .untilAssign, token :: rest =>
-    if isPlausibleLocalBinderToken token then
-      { state with remaining := rest, atLineStart := false, accumulator := pushUnique state.accumulator token }
-    else
-      { state with remaining := rest, atLineStart := false }
-  | .whereParams, ":" :: "=" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .whereParams, "\n" :: tail => { state with remaining := tail, mode := .normal, atLineStart := true }
-  | .whereParams, token :: rest =>
-    if token == "(" || token == ")" || token == "{" || token == "}" || token == "_" then
-      { state with remaining := rest, atLineStart := false }
-    else if isPlausibleLocalBinderToken token then
-      { state with remaining := rest, atLineStart := false, accumulator := pushUnique state.accumulator token }
-    else
-      { state with remaining := rest, mode := .normal, atLineStart := false }
-  | _, _ => { state with remaining := [] }
-
-/-- Step `extractProofLocalBinders` in `.matchArm` or `.skipToWith`. -/
-def stepProofScanArmOrWith (state : ProofScanState) : ProofScanState :=
-  match state.mode, state.remaining with
-  | .matchArm, "=" :: ">" :: tail => { state with remaining := tail, mode := .normal, atLineStart := false }
-  | .matchArm, "\n" :: tail => { state with remaining := tail, mode := .normal, atLineStart := true }
-  | .matchArm, _ :: "." :: _ :: tail => { state with remaining := tail, atLineStart := false }
-  | .matchArm, "." :: _ :: tail => { state with remaining := tail, atLineStart := false }
-  | .matchArm, "@" :: _ :: tail => { state with remaining := tail, atLineStart := false }
-  | .matchArm, token :: rest =>
-    let isDigitToken := !token.isEmpty && token.all Char.isDigit
-    if token == "⟨" || token == "⟩" || token == "," || token == "(" || token == ")" ||
-        token == "[" || token == "]" || token == "+" || token == "_" || token == ":" || isDigitToken then
-      { state with remaining := rest, atLineStart := false }
-    else if isPlausibleLocalBinderToken token then
-      { state with remaining := rest, atLineStart := false, accumulator := pushUnique state.accumulator token }
-    else
-      { state with remaining := rest, mode := .normal, atLineStart := false }
-  | .skipToWith, "\n" :: tail => { state with remaining := tail, atLineStart := true }
-  | .skipToWith, "with" :: tail => { state with remaining := tail, mode := .untilNewline, atLineStart := false }
-  | .skipToWith, token :: tail =>
-    let startsNewTactic :=
-      state.atLineStart &&
-        (token == "have" || token == "let" || token == "exact" || token == "rw" ||
-         token == "simp" || token == "apply" || token == "omega" || token == "by_cases" ||
-         token == "cases" || token == "induction" || token == "rcases" || token == "intro" ||
-         token == "rintro" || token == "obtain" || token == "injection" || token == "·")
-    if startsNewTactic then
-      { state with mode := .normal, atLineStart := true }
-    else
-      { state with remaining := tail, atLineStart := false }
-  | _, _ => { state with remaining := [] }
-
-/-- Step `extractProofLocalBinders` in `.normal` mode for a `|` match arm header. -/
-def stepProofScanPipeArm (state : ProofScanState) (afterPipe : List String) : ProofScanState :=
-  match afterPipe with
-  | "@" :: _ :: tail =>
-    let nextMode := if state.atLineStart && hasTokenPairOnLine "=" ">" tail then .matchArm else .normal
-    { state with remaining := tail, mode := nextMode, atLineStart := false }
-  | "." :: _ :: tail =>
-    let nextMode := if state.atLineStart && hasTokenPairOnLine "=" ">" tail then .matchArm else .normal
-    { state with remaining := tail, mode := nextMode, atLineStart := false }
-  | firstToken :: secondToken :: tail =>
-    if state.atLineStart && hasTokenPairOnLine "=" ">" (firstToken :: secondToken :: tail) then
-      let startAtFirst := firstToken == "[" || firstToken == "(" || firstToken == "⟨" ||
-        secondToken == ":" || secondToken == "," || secondToken == "+"
-      let nextRemaining := if startAtFirst then firstToken :: secondToken :: tail else secondToken :: tail
-      { state with remaining := nextRemaining, mode := .matchArm, atLineStart := false }
-    else
-      { state with remaining := firstToken :: secondToken :: tail, mode := .normal, atLineStart := false }
-  | other => { state with remaining := other, mode := .normal, atLineStart := false }
-
-/-- Step `extractProofLocalBinders` in `.normal` mode. -/
-def stepProofScanNormal (state : ProofScanState) : ProofScanState :=
-  let pushIfBinder (candidate : String) : Array String :=
-    if isPlausibleLocalBinderToken candidate then pushUnique state.accumulator candidate else state.accumulator
-  match state.remaining with
-  | [] => state
-  | "\n" :: tail => { state with remaining := tail, atLineStart := true }
-  | "where" :: tail => { state with remaining := tail, atLineStart := false, afterWhere := true }
-  | "have" :: "⟨" :: tail | "have" :: "(" :: tail | "let" :: "⟨" :: tail | "obtain" :: tail =>
-    { state with remaining := tail, mode := .untilAssign, atLineStart := false }
-  | "have" :: candidate :: tail | "suffices" :: candidate :: tail |
-    "let" :: "mut" :: candidate :: tail | "let" :: "rec" :: candidate :: tail |
-    "let" :: candidate :: tail | "by_cases" :: candidate :: ":" :: tail |
-    "cases" :: candidate :: ":" :: tail =>
-    { state with remaining := tail, atLineStart := false, accumulator := pushIfBinder candidate }
-  | "next" :: rest | "fun" :: rest => { state with remaining := rest, mode := .untilArrow, atLineStart := false }
-  | "intro" :: rest | "rintro" :: rest | "rename_i" :: rest | "funext" :: rest =>
-    { state with remaining := rest, mode := .untilNewline, atLineStart := false }
-  | "ext" :: "(" :: tail => { state with remaining := tail, atLineStart := false }
-  | "ext" :: rest =>
-    let nextMode := if state.atLineStart then .untilNewline else .normal
-    { state with remaining := rest, mode := nextMode, atLineStart := false }
-  | "rcases" :: rest | "injection" :: rest =>
-    { state with remaining := rest, mode := .skipToWith, atLineStart := false }
-  | "with" :: "|" :: tail => stepProofScanPipeArm { state with atLineStart := true } tail
-  | "|" :: tail => stepProofScanPipeArm state tail
-  | token :: rest =>
-    let isWhereMethod := state.atLineStart && state.afterWhere &&
-      (isPlausibleLocalBinderToken token || token == "rfl") && hasTokenPairOnLine ":" "=" rest
-    let nextMode := if isWhereMethod then .whereParams else .normal
-    { state with remaining := rest, mode := nextMode, atLineStart := false }
-
-/-- Extract local binders (`have`, `have ⟨...⟩`, `suffices`, `let`, `next`, `intro`, `rintro`,
-    `rename_i`, `by_cases`, `cases h :`, `| ctor args =>`, `fun args =>`, `rcases ... with`,
-    `injection ... with`, `obtain ... :=`, and `theorem ... where` field parameters) from non-comment proof body text. -/
-def extractProofLocalBinders (cleanCode : String) : Array String :=
-  let tokens := tokenizeSimpleCode cleanCode
-  let rec loop : Nat → ProofScanState → Array String
-    | 0, state => state.accumulator
-    | fuel + 1, state =>
-      if state.remaining.isEmpty then state.accumulator
-      else
-        let nextState :=
-          match state.mode with
-          | .normal => stepProofScanNormal state
-          | .matchArm | .skipToWith => stepProofScanArmOrWith state
-          | .untilArrow | .untilNewline | .untilAssign | .whereParams => stepProofScanDelimited state
-        loop fuel nextState
-  loop (tokens.length * 2 + 1) ⟨tokens, .normal, true, false, #[]⟩
+/-- Return `true` iff any AST node in `nodes` contains a tactic block or `where` clause. -/
+def astHasTacticOrWhere (nodes : Array Syntax) : Bool :=
+  let rec walk : Syntax → Bool
+    | .node _ kind args =>
+      kind == ``Parser.Term.byTactic || kind == ``Parser.Term.whereDecls ||
+      kind == ``Parser.Command.whereStructInst ||
+      args.foldl (fun found child => found || walk child) false
+    | _ => false
+  nodes.any walk
 
 /-- Source `(startLine, endLine)` 1-based range for `declarationName` from `declRangeExt`. -/
 def declarationLineRange (environment : Environment) (declarationName : Name) : Nat × Nat :=
@@ -676,29 +555,6 @@ def declarationLineRange (environment : Environment) (declarationName : Name) : 
 /-- Source start line for `declarationName` from `declRangeExt` (defaults to `0`). -/
 def declarationStartLine (environment : Environment) (declarationName : Name) : Nat :=
   (declarationLineRange environment declarationName).1
-
-/-- Domain wrapper for non-comment source lines of a single `.lean` file. -/
-structure SourceLines where
-  lines : Array String
-
-/-- Extract the inclusive 1-based `[startLine..endLine]` slice from `source`. -/
-def sliceSourceLines (source : SourceLines) (startLine endLine : Nat) : String :=
-  let lines := source.lines
-  if startLine == 0 || lines.isEmpty then
-    ""
-  else
-    let firstIndex := startLine - 1
-    let lastIndex := min endLine lines.size
-    let rec joinLoop (index : Nat) (accumulator : String) : String :=
-      if _hLt : index < lastIndex then
-        if hBound : index < lines.size then
-          joinLoop (index + 1) (accumulator ++ lines[index]'hBound ++ "\n")
-        else
-          accumulator
-      else
-        accumulator
-    termination_by lastIndex - index
-    joinLoop firstIndex ""
 
 /-- Extract the declaration name from a `Meta.InstanceEntry`, if present. -/
 def instanceEntryName? (entry : Meta.InstanceEntry) : Option Name :=
@@ -752,29 +608,65 @@ def collectStructureOwnedNames (environment : Environment)
         structureInfo.fieldInfo.foldl (fun current field => current.insert field.projFn) withCtors
     | _ => accumulator
 
-/-- Classify a declaration into its precise `NodeKind` using both `ConstantInfo` and non-comment header tokens. -/
+/-- Unwrap `Parser.Command.declaration` to its inner command syntax node (`definition`, `theorem`, etc.). -/
+def unwrapDeclSyntax (stx : Syntax) : Syntax :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Parser.Command.declaration then args.getD 1 stx else stx
+  | other => other
+
+/-- Classify the first matching declaration/command AST node in `astNodes` into a `NodeKind`. -/
+def astDeclKind? (astNodes : Array Syntax) : Option NodeKind :=
+  astNodes.findSome? fun stx =>
+    let inner := unwrapDeclSyntax stx
+    let kind := inner.getKind
+    if kind == ``Parser.Command.macro_rules then some .macroRulesDecl
+    else if kind == ``Parser.Command.elab_rules then some .elabRulesDecl
+    else if kind == ``Parser.Command.syntaxCat then some .syntaxCategoryDecl
+    else if kind == ``Parser.Command.notation || kind == ``Parser.Command.mixfix then some .notationDecl
+    else if kind == ``Parser.Command.syntax then some .syntaxDecl
+    else if kind == ``Parser.Command.instance then some .instanceDecl
+    else if kind == ``Parser.Command.abbrev then some .abbrevDecl
+    else if kind == ``Parser.Command.initialize then some .initializeDecl
+    else if kind == ``Parser.Command.structure then
+      if inner.getArgs[0]?.map Syntax.getKind == some ``Parser.Command.classTk then some .classDecl
+      else some .structureDecl
+    else if kind == ``Parser.Command.classInductive then some .classDecl
+    else if kind == ``Parser.Command.inductive then some .inductiveDecl
+    else if kind == ``Parser.Command.theorem then some .theoremDecl
+    else if kind == ``Parser.Command.opaque then some .opaqueDecl
+    else if kind == ``Parser.Command.axiom then some .axiomDecl
+    else if kind == ``Parser.Command.definition then some .defDecl
+    else none
+
+theorem astDeclKind?_empty : astDeclKind? #[] = none := by
+  simp [astDeclKind?]
+
+/-- Classify a declaration into its precise `NodeKind` using `ConstantInfo` and parsed `Syntax` AST nodes. -/
 def classifyConstantInfo (environment : Environment) (instanceNames : Std.HashSet Name)
-    (headerTokens : Std.HashSet String) (declarationName : Name) : ConstantInfo → NodeKind
+    (astNodes : Array Syntax) (declarationName : Name) : ConstantInfo → NodeKind
   | .defnInfo _ =>
-    if headerTokens.contains "macro_rules" then .macroRulesDecl
-    else if headerTokens.contains "elab_rules" then .elabRulesDecl
-    else if headerTokens.contains "declare_syntax_cat" then .syntaxCategoryDecl
-    else if headerTokens.contains "infix" || headerTokens.contains "infixl" ||
-            headerTokens.contains "infixr" || headerTokens.contains "prefix" ||
-            headerTokens.contains "postfix" || headerTokens.contains "notation" then .notationDecl
-    else if instanceNames.contains declarationName || headerTokens.contains "instance" then .instanceDecl
-    else if headerTokens.contains "syntax" && !headerTokens.contains "def" && !headerTokens.contains "abbrev" then .syntaxDecl
-    else if Lean.getReducibilityStatusCore environment declarationName == ReducibilityStatus.reducible then .abbrevDecl
-    else .defDecl
+    match astDeclKind? astNodes with
+    | some .macroRulesDecl => .macroRulesDecl
+    | some .elabRulesDecl => .elabRulesDecl
+    | some .syntaxCategoryDecl => .syntaxCategoryDecl
+    | some .notationDecl => .notationDecl
+    | some .syntaxDecl => .syntaxDecl
+    | some .instanceDecl => .instanceDecl
+    | some .abbrevDecl => .abbrevDecl
+    | _ =>
+      if instanceNames.contains declarationName then .instanceDecl
+      else if Lean.getReducibilityStatusCore environment declarationName == ReducibilityStatus.reducible then .abbrevDecl
+      else .defDecl
   | .thmInfo _ =>
-    if instanceNames.contains declarationName || headerTokens.contains "instance" then .instanceDecl
+    if instanceNames.contains declarationName || astDeclKind? astNodes == some .instanceDecl then .instanceDecl
     else .theoremDecl
   | .opaqueInfo _ =>
-    if headerTokens.contains "initialize" then .initializeDecl else .opaqueDecl
+    if astDeclKind? astNodes == some .initializeDecl then .initializeDecl else .opaqueDecl
   | .axiomInfo _ => .axiomDecl
   | .inductInfo _ =>
-    if Lean.isClass environment declarationName || headerTokens.contains "class" then .classDecl
-    else if Lean.isStructure environment declarationName || headerTokens.contains "structure" then .structureDecl
+    if Lean.isClass environment declarationName || astDeclKind? astNodes == some .classDecl then .classDecl
+    else if Lean.isStructure environment declarationName || astDeclKind? astNodes == some .structureDecl then .structureDecl
     else .inductiveDecl
   | .ctorInfo _ => .constructorDecl
   | .recInfo _ => .defDecl
@@ -782,10 +674,10 @@ def classifyConstantInfo (environment : Environment) (instanceNames : Std.HashSe
 
 /-- Build child `Parameter` and `Variable` nodes for a value-bearing declaration, walking all child
     auxiliaries (`match_*`, `_unary`, `_mutual`, `_sunfold`) and supplementing stripped `module`
-    theorem proof bodies from non-comment source code. -/
+    theorem proof bodies from parsed `Syntax` AST binder nodes. -/
 def buildValueBinderChildren (environment : Environment)
     (moduleDeclarations : Array (Name × ConstantInfo))
-    (cleanSpanCode : String) (spanTokens : Std.HashSet String)
+    (astNodes : Array Syntax) (spanTokens binderTokens : Std.HashSet String)
     (declarationName : Name) (constantInfo : ConstantInfo) : List TreeNode :=
   let line := declarationStartLine environment declarationName
   let (typeParameters, returnTypeExpr) := collectTypeParametersAndReturn constantInfo.type #[]
@@ -806,19 +698,19 @@ def buildValueBinderChildren (environment : Environment)
       else
         (accumulator, hasStripped)
   let withProofVariables :=
+    let astKind := astDeclKind? astNodes
     let isMetaCodegen :=
       spanTokens.contains "MacroM" || spanTokens.contains "CommandElabM" ||
       spanTokens.contains "TermElabM" || spanTokens.contains "TSyntax" ||
-      spanTokens.contains "macro_rules" || spanTokens.contains "elab_rules"
+      astKind == some .macroRulesDecl || astKind == some .elabRulesDecl
     match constantInfo with
     | .thmInfo _ =>
-      (extractProofLocalBinders cleanSpanCode).foldl pushUnique withAuxVariables
+      (extractProofLocalBindersFromAst astNodes).foldl pushUnique withAuxVariables
     | _ =>
-      if hasStrippedProofAux || (!isMetaCodegen && (spanTokens.contains "by" || spanTokens.contains "where")) then
-        (extractProofLocalBinders cleanSpanCode).foldl pushUnique withAuxVariables
+      if hasStrippedProofAux || (!isMetaCodegen && astHasTacticOrWhere astNodes) then
+        (extractProofLocalBindersFromAst astNodes).foldl pushUnique withAuxVariables
       else
         withAuxVariables
-  let binderTokens := extractNonProjectionIdentifierTokens cleanSpanCode
   let visibleParameters := allParameters.filter fun parameterName => binderTokens.contains parameterName
   let visibleVariables := withProofVariables.foldl (init := #[]) fun accumulator variableName =>
     if !binderTokens.contains variableName || visibleParameters.contains variableName then
@@ -832,14 +724,22 @@ def buildValueBinderChildren (environment : Environment)
     TreeNode.mk .variable variableName line []
   parameterNodes ++ variableNodes
 
-/-- Return `true` iff `cleanCode` explicitly declares a structure constructor `<ctorName> ::`. -/
-def hasExplicitStructureConstructor (cleanCode ctorName : String) : Bool :=
-  let tokens := tokenizeSimpleCode cleanCode
-  let rec scan : List String → Bool
-    | name :: ":" :: ":" :: tail => name == ctorName || scan tail
-    | _ :: rest => scan rest
-    | [] => false
-  scan tokens
+/-- Return `true` iff `astNodes` contains an explicit `Parser.Command.structCtor` declaring `ctorName ::`. -/
+def hasExplicitStructureConstructorInAst (astNodes : Array Syntax) (ctorName : String) : Bool :=
+  let rec walk : Syntax → Bool
+    | .node _ kind args =>
+      if kind == ``Parser.Command.structCtor then
+        match args[1]? with
+        | some (Syntax.ident _ _ val _) => val.eraseMacroScopes.toString == ctorName
+        | _ => false
+      else
+        args.foldl (fun found child => found || walk child) false
+    | _ => false
+  astNodes.any walk
+
+theorem hasExplicitStructureConstructorInAst_empty (ctorName : String) :
+    hasExplicitStructureConstructorInAst #[] ctorName = false := by
+  simp [hasExplicitStructureConstructorInAst]
 
 /-- Extract named binders (`Parameter`) from a structure/class field's own type (skipping the
     enclosing structure/class type parameters and `self`). -/
@@ -859,10 +759,9 @@ def buildFieldBinderChildren (environment : Environment) (binderTokens : Std.Has
 /-- Build child nodes (`Parameter`, `Constructor`, `Field`) for an inductive/structure/class declaration,
     sorting fields by source line and skipping parent type params on inductive constructors. -/
 def buildInductiveChildren (environment : Environment)
-    (cleanSpanCode : String) (spanTokens : Std.HashSet String)
+    (astNodes : Array Syntax) (spanTokens binderTokens : Std.HashSet String)
     (declarationName : Name) (inductiveValue : InductiveVal) : List TreeNode :=
   let line := declarationStartLine environment declarationName
-  let binderTokens := extractNonProjectionIdentifierTokens cleanSpanCode
   let parentParams := (collectTypeParameters inductiveValue.type #[]).filter
     fun parameterName => binderTokens.contains parameterName
   let parameterNodes := parentParams.toList.map fun parameterName =>
@@ -873,7 +772,7 @@ def buildInductiveChildren (environment : Environment)
       match inductiveValue.ctors with
       | [ctorName] =>
         let shortCtor := shortComponentName ctorName
-        if hasExplicitStructureConstructor cleanSpanCode shortCtor then
+        if hasExplicitStructureConstructorInAst astNodes shortCtor then
           let ctorLine := declarationStartLine environment ctorName
           [TreeNode.mk .constructorDecl shortCtor (if ctorLine == 0 then line else ctorLine) []]
         else []
@@ -943,11 +842,12 @@ def deduplicateAnonymousEntries :
       deduplicateAnonymousEntries tail seenAnonymous (node :: accumulator)
 
 /-- Build the top-to-bottom `TreeNode` for a single compiled module file, keeping ONLY declarations
-    and binders that directly appear in the `.lean` source. -/
+    and binders that directly appear in the parsed `.lean` `Syntax` AST. -/
 def buildFileTree (environment : Environment) (instanceNames : Std.HashSet Name)
     (filePath : String) (sourceText : String) (moduleName : Name)
     (parsedCommands : Array Syntax := #[]) : TreeNode :=
-  let cleanSource : SourceLines := ⟨((stripLeanCommentsAndStrings sourceText).splitOn "\n").toArray⟩
+  let fileMap := FileMap.ofString sourceText
+  let declAstEntries := collectDeclAstEntries fileMap parsedCommands
   let moduleDeclarations := collectModuleDeclarations environment moduleName
   let ownedNames := collectStructureOwnedNames environment moduleDeclarations
   let namespaceEntries := extractNamespaceEntriesFromAst sourceText parsedCommands
@@ -956,16 +856,15 @@ def buildFileTree (environment : Environment) (instanceNames : Std.HashSet Name)
       accumulator
     else
       let (startLine, endLine) := declarationLineRange environment declarationName
-      let cleanSpanCode := sliceSourceLines cleanSource startLine endLine
-      let spanTokens := extractIdentifierTokens cleanSpanCode
-      let headerCode := extractDeclarationHeader cleanSpanCode
-      let headerTokens := extractIdentifierTokens headerCode
-      let headerDottedTokens := extractDottedIdentifierTokens headerCode
+      let astNodes := findDeclAstNodes declAstEntries startLine endLine
+      let spanTokens := collectAstSpanTokens astNodes
+      let binderTokens := collectAstBinderTokens astNodes
+      let headerDottedTokens := collectAstHeaderDottedTokens astNodes
       let shortName := shortComponentName declarationName
-      let kind := classifyConstantInfo environment instanceNames headerTokens declarationName constantInfo
+      let kind := classifyConstantInfo environment instanceNames astNodes declarationName constantInfo
       let nameInSource := spanTokens.contains shortName
       let isAnonymousRule :=
-        (kind == .instanceDecl && !nameInSource && headerTokens.contains "instance") ||
+        (kind == .instanceDecl && !nameInSource && astDeclKind? astNodes == some .instanceDecl) ||
         (kind == .syntaxDecl && !nameInSource) ||
         kind == .notationDecl ||
         kind == .macroRulesDecl || kind == .elabRulesDecl
@@ -977,8 +876,10 @@ def buildFileTree (environment : Environment) (instanceNames : Std.HashSet Name)
           else writtenDeclarationName headerDottedTokens declarationName
         let children :=
           match constantInfo with
-          | .inductInfo inductiveValue => buildInductiveChildren environment cleanSpanCode spanTokens declarationName inductiveValue
-          | _ => buildValueBinderChildren environment moduleDeclarations cleanSpanCode spanTokens declarationName constantInfo
+          | .inductInfo inductiveValue =>
+            buildInductiveChildren environment astNodes spanTokens binderTokens declarationName inductiveValue
+          | _ =>
+            buildValueBinderChildren environment moduleDeclarations astNodes spanTokens binderTokens declarationName constantInfo
         accumulator.push (startLine, displayName, TreeNode.mk kind displayName startLine children)
   let sortedEntries := rawEntries.toList.mergeSort fun left right =>
     if left.1 != right.1 then left.1 < right.1 else left.2.1 ≤ right.2.1

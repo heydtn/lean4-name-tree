@@ -580,18 +580,82 @@ def findNamespaceComponentIdx? (activeNs : List String) (slice targetConst : Str
         | k' + 1 => checkPrefix k'
     checkPrefix activeNs.length
 
+/-- Count total nested scope depth of `stack` (counting each component of multi-part
+    `namespace A.B` as a separate scope level, matching Lean 4's `end B` semantics). -/
+def scopeDepth (stack : ScopeStack) : Nat :=
+  stack.foldl (init := 0) fun acc (_, parts) => acc + max 1 parts.length
+
+/-- Record a single opened namespace identifier `identStx` into `cur`, resolving relative to both
+    prefixes of `activeNamespaceParts stack` and already-opened namespaces in `cur` (handling
+    chained opens such as `open A; open B` and `open A B`). -/
+def addOpenedNamespaceIdent (source : String) (stack : ScopeStack)
+    (cur : List (Nat × List String)) (identStx : Syntax) : List (Nat × List String) :=
+  match identStx with
+  | .ident (.original _ s _ e) _ _ _ =>
+    let depth := scopeDepth stack
+    let slice := String.Pos.Raw.extract source s e
+    let parts := slice.splitOn "."
+    if slice.startsWith "_root_." then
+      (depth, parts.drop 1) :: cur
+    else
+      let activeNs := activeNamespaceParts stack
+      let withActive := (List.range (activeNs.length + 1)).foldl (init := cur) fun acc k =>
+        (depth, activeNs.take k ++ parts) :: acc
+      cur.foldl (init := withActive) fun acc (_, openParts) =>
+        (depth, openParts ++ parts) :: acc
+  | _ => cur
+
+/-- Record opened namespaces from a `Parser.Command.open` (or `Parser.Term.open`) AST node
+    scoped to `scopeDepth stack`. -/
+def stepOpenNamespaces (source : String) (stack : ScopeStack)
+    (opened : List (Nat × List String)) (stx : Syntax) : List (Nat × List String) :=
+  if stx.getKind != ``Parser.Command.open && stx.getKind != ``Parser.Term.open then opened
+  else
+    match stx.getArgs[1]? with
+    | some openDecl =>
+      let k := openDecl.getKind
+      if k == ``Parser.Command.openSimple then
+        match openDecl.getArgs[0]? with
+        | some idList => idList.getArgs.foldl (addOpenedNamespaceIdent source stack) opened
+        | none => opened
+      else if k == ``Parser.Command.openScoped then
+        match openDecl.getArgs[1]? with
+        | some idList => idList.getArgs.foldl (addOpenedNamespaceIdent source stack) opened
+        | none => opened
+      else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
+              k == ``Parser.Command.openRenaming then
+        match openDecl.getArgs[0]? with
+        | some nsId => addOpenedNamespaceIdent source stack opened nsId
+        | none => opened
+      else opened
+    | none => opened
+
 /-- Collect `namespace`/`end`/`open`/`export` header edits matching `targetConst` (or a child
     namespace `targetConst.<sub...>`) in `source` via Lean's cached `Parser.parseCommand` AST,
-    tracking active `ScopeStack`, recursing into `open ... in ...`, and inspecting ONLY
-    namespace-position identifiers (never member lists). -/
+    tracking active `ScopeStack` and chained `open` sets, recursing into `open ... in ...`,
+    and inspecting ONLY namespace-position identifiers (never member lists). -/
 def collectNamespaceCommandEdits (environment : Environment) (source filePath targetConst : String)
     (oldShort newShort : String) : IO (Array ByteEdit) := do
   let cmds ← parseFileCommandsCached environment source filePath
-  let checkNsIdent (stack : ScopeStack) (isRelativeOnly : Bool) (identStx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+  let tParts := targetConst.splitOn "."
+  let checkNsIdent (stack : ScopeStack) (opened : List (Nat × List String))
+      (isRelativeOnly : Bool) (identStx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
     match identStx with
     | .ident (.original _ startPos _ endPos) _ _ _ =>
       let slice := String.Pos.Raw.extract source startPos endPos
-      match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst isRelativeOnly with
+      let compIdx? :=
+        match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst isRelativeOnly with
+        | some idx => some idx
+        | none =>
+          if isRelativeOnly || slice.startsWith "_root_." then none
+          else
+            let sliceParts := slice.splitOn "."
+            opened.findSome? fun (_, openParts) =>
+              let full := openParts ++ sliceParts
+              if tParts.isPrefixOf full && tParts.length > openParts.length then
+                some (tParts.length - 1 - openParts.length)
+              else none
+      match compIdx? with
       | some compIdx =>
         match replaceComponentAt slice compIdx oldShort newShort with
         | some replacement =>
@@ -601,80 +665,106 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
         | none => acc
       | none => acc
     | _ => acc
-  let checkOpenDecl (stack : ScopeStack) (openDecl : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+  let checkOpenDecl (stack : ScopeStack) (opened : List (Nat × List String))
+      (openDecl : Syntax) (acc : Array ByteEdit) : List (Nat × List String) × Array ByteEdit :=
     let k := openDecl.getKind
     if k == ``Parser.Command.openSimple then
       match openDecl.getArgs[0]? with
-      | some idList => idList.getArgs.foldl (fun cur idStx => checkNsIdent stack false idStx cur) acc
-      | none => acc
+      | some idList =>
+        idList.getArgs.foldl (init := (opened, acc)) fun (curOpened, curAcc) idStx =>
+          let nextAcc := checkNsIdent stack curOpened false idStx curAcc
+          let nextOpened := addOpenedNamespaceIdent source stack curOpened idStx
+          (nextOpened, nextAcc)
+      | none => (opened, acc)
     else if k == ``Parser.Command.openScoped then
       match openDecl.getArgs[1]? with
-      | some idList => idList.getArgs.foldl (fun cur idStx => checkNsIdent stack false idStx cur) acc
-      | none => acc
+      | some idList =>
+        idList.getArgs.foldl (init := (opened, acc)) fun (curOpened, curAcc) idStx =>
+          let nextAcc := checkNsIdent stack curOpened false idStx curAcc
+          let nextOpened := addOpenedNamespaceIdent source stack curOpened idStx
+          (nextOpened, nextAcc)
+      | none => (opened, acc)
     else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
             k == ``Parser.Command.openRenaming then
       match openDecl.getArgs[0]? with
-      | some nsId => checkNsIdent stack false nsId acc
-      | none => acc
-    else acc
-  let rec walkTermOpens (stack : ScopeStack) : Syntax → Array ByteEdit → Array ByteEdit
-    | .node _ kind args, acc =>
-      let acc' :=
-        if kind == ``Parser.Term.open then
+      | some nsId =>
+        let nextAcc := checkNsIdent stack opened false nsId acc
+        let nextOpened := addOpenedNamespaceIdent source stack opened nsId
+        (nextOpened, nextAcc)
+      | none => (opened, acc)
+    else (opened, acc)
+  let rec walkTermOpens (stack : ScopeStack) (opened : List (Nat × List String))
+      (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+    match stx with
+    | .node _ kind args =>
+      if kind == ``Parser.Term.open then
+        let (nextOpened, acc') :=
           match args[1]? with
-          | some openDecl => checkOpenDecl stack openDecl acc
-          | none => acc
-        else acc
-      args.foldl (fun current child => walkTermOpens stack child current) acc'
-    | _, acc => acc
-  let rec walkCmd (fuel : Nat) (stack : ScopeStack) (stx : Syntax) (acc : Array ByteEdit) :
-      ScopeStack × Array ByteEdit :=
+          | some openDecl => checkOpenDecl stack opened openDecl acc
+          | none => (opened, acc)
+        if h : 3 < args.size then
+          walkTermOpens stack nextOpened (args[3]'h) acc'
+        else acc'
+      else
+        args.attach.foldl (fun current ⟨child, _⟩ => walkTermOpens stack opened child current) acc
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+      simp_wf; omega
+    · have := Array.sizeOf_lt_of_mem ‹_›
+      simp_wf; omega
+  let rec walkCmd (fuel : Nat) (stack : ScopeStack) (opened : List (Nat × List String))
+      (stx : Syntax) (acc : Array ByteEdit) :
+      ScopeStack × List (Nat × List String) × Array ByteEdit :=
     match fuel with
-    | 0 => (stack, acc)
+    | 0 => (stack, opened, acc)
     | remaining + 1 =>
       let kind := stx.getKind
       if kind == ``Parser.Command.in then
         match stx.getArgs[0]?, stx.getArgs[2]? with
         | some hdr, some body =>
-          let (stack1, acc1) := walkCmd remaining stack hdr acc
-          let (_, acc2) := walkCmd remaining stack1 body acc1
-          (stack, acc2)
-        | _, _ => (stack, acc)
+          let (stack1, opened1, acc1) := walkCmd remaining stack opened hdr acc
+          let (_, _, acc2) := walkCmd remaining stack1 opened1 body acc1
+          (stack, opened, acc2)
+        | _, _ => (stack, opened, acc)
       else if kind == ``Parser.Command.namespace then
         let acc' :=
           match stx.getArgs[1]? with
-          | some nsId => checkNsIdent stack true nsId acc
+          | some nsId => checkNsIdent stack opened true nsId acc
           | none => acc
-        (stepNamespaceStack source stack stx, acc')
+        (stepNamespaceStack source stack stx, opened, acc')
       else if kind == ``Parser.Command.section then
-        (stepNamespaceStack source stack stx, acc)
+        (stepNamespaceStack source stack stx, opened, acc)
       else if kind == ``Parser.Command.end then
         let nextStack := stepNamespaceStack source stack stx
+        let nextOpened := opened.filter fun (d, _) => d ≤ scopeDepth nextStack
         let closedNamespace := activeNamespaceParts stack != activeNamespaceParts nextStack
         let acc' :=
           if closedNamespace then
             match stx.getArgs[1]? with
             | some optId =>
               match optId.getArgs[0]? with
-              | some nsId => checkNsIdent nextStack true nsId acc
+              | some nsId => checkNsIdent nextStack nextOpened true nsId acc
               | none => acc
             | none => acc
           else acc
-        (nextStack, acc')
+        (nextStack, nextOpened, acc')
       else if kind == ``Parser.Command.open then
-        let acc' :=
+        let (nextOpened, acc') :=
           match stx.getArgs[1]? with
-          | some openDecl => checkOpenDecl stack openDecl acc
-          | none => acc
-        (stack, acc')
+          | some openDecl => checkOpenDecl stack opened openDecl acc
+          | none => (opened, acc)
+        (stack, nextOpened, acc')
       else if kind == ``Parser.Command.export then
         let acc' :=
           match stx.getArgs[1]? with
-          | some nsId => checkNsIdent stack false nsId acc
+          | some nsId => checkNsIdent stack opened false nsId acc
           | none => acc
-        (stack, acc')
-      else (stack, walkTermOpens stack stx acc)
-  let (_, edits) := cmds.foldl (init := ([], #[])) fun (stack, acc) cmd => walkCmd 64 stack cmd acc
+        (stack, opened, acc')
+      else (stack, opened, walkTermOpens stack opened stx acc)
+  let (_, _, edits) := cmds.foldl (init := ([], [], #[])) fun (stack, opened, acc) cmd =>
+    walkCmd 64 stack opened cmd acc
   return edits
 
 /-- Collect qualified identifier edits inside Lean syntax quotations `` `(...) `` and double-backtick
@@ -684,8 +774,9 @@ def collectSyntaxQuotationEdits (environment : Environment) (source filePath tar
   if !source.contains '`' || (source.splitOn targetConst).length ≤ 1 then
     return #[]
   let cmds ← parseFileCommandsCached environment source filePath
-  let rec walkQuoted (inQuot : Bool) : Syntax → Array ByteEdit → Array ByteEdit
-    | .ident (.original _ startPos _ endPos) _ _ _, acc =>
+  let rec walkQuoted (inQuot : Bool) (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+    match stx with
+    | .ident (.original _ startPos _ endPos) _ _ _ =>
       if !inQuot then acc
       else
         let slice := String.Pos.Raw.extract source startPos endPos
@@ -705,13 +796,24 @@ def collectSyntaxQuotationEdits (environment : Environment) (source filePath tar
             else acc
           | none => acc
         else acc
-    | .node _ kind args, acc =>
-      let kindStr := kind.toString
-      let nowInQuot :=
-        if (kindStr.splitOn "antiquot").length > 1 then false
-        else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
-      args.foldl (fun current child => walkQuoted nowInQuot child current) acc
-    | _, acc => acc
+    | .node _ kind args =>
+      if kind == ``Parser.Term.dynamicQuot then
+        if h : 3 < args.size then
+          walkQuoted true (args[3]'h) acc
+        else acc
+      else
+        let kindStr := kind.toString
+        let nowInQuot :=
+          if (kindStr.splitOn "antiquot").length > 1 then false
+          else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+        args.attach.foldl (fun current ⟨child, _⟩ => walkQuoted nowInQuot child current) acc
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+      simp_wf; omega
+    · have := Array.sizeOf_lt_of_mem ‹_›
+      simp_wf; omega
   return cmds.foldl (fun acc cmd => walkQuoted false cmd acc) #[]
 
 /-- Collect all semantic `ReferenceSite`s for global constant `targetModule`/`targetConst`. -/
@@ -782,48 +884,6 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
                 else none
               else none
             | .fvar _ _ => none
-
-/-- Count total nested scope depth of `stack` (counting each component of multi-part
-    `namespace A.B` as a separate scope level, matching Lean 4's `end B` semantics). -/
-def scopeDepth (stack : ScopeStack) : Nat :=
-  stack.foldl (init := 0) fun acc (_, parts) => acc + max 1 parts.length
-
-/-- Record opened namespaces from a `Parser.Command.open` AST node scoped to `scopeDepth stack`. -/
-def stepOpenNamespaces (source : String) (stack : ScopeStack)
-    (opened : List (Nat × List String)) (stx : Syntax) : List (Nat × List String) :=
-  if stx.getKind != ``Parser.Command.open then opened
-  else
-    let activeNs := activeNamespaceParts stack
-    let depth := scopeDepth stack
-    let addIdent (cur : List (Nat × List String)) (identStx : Syntax) : List (Nat × List String) :=
-      match identStx with
-      | .ident (.original _ s _ e) _ _ _ =>
-        let slice := String.Pos.Raw.extract source s e
-        let parts := slice.splitOn "."
-        if slice.startsWith "_root_." then
-          (depth, parts.drop 1) :: cur
-        else
-          (List.range (activeNs.length + 1)).foldl (init := cur) fun acc k =>
-            (depth, activeNs.take k ++ parts) :: acc
-      | _ => cur
-    match stx.getArgs[1]? with
-    | some openDecl =>
-      let k := openDecl.getKind
-      if k == ``Parser.Command.openSimple then
-        match openDecl.getArgs[0]? with
-        | some idList => idList.getArgs.foldl addIdent opened
-        | none => opened
-      else if k == ``Parser.Command.openScoped then
-        match openDecl.getArgs[1]? with
-        | some idList => idList.getArgs.foldl addIdent opened
-        | none => opened
-      else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
-              k == ``Parser.Command.openRenaming then
-        match openDecl.getArgs[0]? with
-        | some nsId => addIdent opened nsId
-        | none => opened
-      else opened
-    | none => opened
 
 /-- Collect `(kind := <ident>)` edits inside `macro_rules` / `elab_rules` commands using Lean's
     real `Parser.parseCommand` `Syntax` AST with active `ScopeStack`, `open` set, and `in` scoping. -/
@@ -949,31 +1009,43 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
             String.Pos.Raw.extract source s e == parentConst
           | _ => false
         else false
-      let rec walkApp (inQuot : Bool) : Syntax → Array ByteEdit → Array ByteEdit
-        | .node _ kind args, acc =>
-          let kindStr := kind.toString
-          let nowInQuot :=
-            if (kindStr.splitOn "antiquot").length > 1 then false
-            else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
-          let accWithArgs :=
-            if kind == ``Parser.Term.app then
-              match args[0]?, args[1]? with
-              | some fn, some argsNode =>
-                if matchesCallee nowInQuot fn then
-                  argsNode.getArgs.foldl (init := acc) fun current arg =>
-                    if arg.getKind == ``Parser.Term.namedArgument then
-                      match arg.getArgs[1]? with
-                      | some (Syntax.ident (.original _ s _ e) _ _ _) =>
-                        if String.Pos.Raw.extract source s e == oldLocal then
-                          current.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := newLocal }
-                        else current
-                      | _ => current
-                    else current
-                else acc
-              | _, _ => acc
+      let rec walkApp (inQuot : Bool) (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+        match stx with
+        | .node _ kind args =>
+          if kind == ``Parser.Term.dynamicQuot then
+            if h : 3 < args.size then
+              walkApp true (args[3]'h) acc
             else acc
-          args.foldl (fun current child => walkApp nowInQuot child current) accWithArgs
-        | _, acc => acc
+          else
+            let kindStr := kind.toString
+            let nowInQuot :=
+              if (kindStr.splitOn "antiquot").length > 1 then false
+              else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+            let accWithArgs :=
+              if kind == ``Parser.Term.app then
+                match args[0]?, args[1]? with
+                | some fn, some argsNode =>
+                  if matchesCallee nowInQuot fn then
+                    argsNode.getArgs.foldl (init := acc) fun current arg =>
+                      if arg.getKind == ``Parser.Term.namedArgument then
+                        match arg.getArgs[1]? with
+                        | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                          if String.Pos.Raw.extract source s e == oldLocal then
+                            current.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := newLocal }
+                          else current
+                        | _ => current
+                      else current
+                  else acc
+                | _, _ => acc
+              else acc
+            args.attach.foldl (fun current ⟨child, _⟩ => walkApp nowInQuot child current) accWithArgs
+        | _ => acc
+      termination_by sizeOf stx
+      decreasing_by
+        · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+          simp_wf; omega
+        · have := Array.sizeOf_lt_of_mem ‹_›
+          simp_wf; omega
       let edits := cmds.foldl (fun acc cmd => walkApp false cmd acc) #[]
       if !edits.isEmpty then
         plans := plans.push { filePath := entry.sourcePath, edits }
