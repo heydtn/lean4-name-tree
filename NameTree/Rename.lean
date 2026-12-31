@@ -225,14 +225,39 @@ def locationToByteRange (fileMap : FileMap) (location : Lsp.RefInfo.Location) : 
   let endPos := fileMap.lspPosToUtf8Pos ⟨location.endPosLine, location.endPosCharacter⟩
   (startPos.byteIdx, endPos.byteIdx)
 
+/-- Normalize a relative file/directory path by stripping repeated leading `"./"` prefixes
+    (preserving `"."` for `"./"` / `"././"`) and any trailing `"/"` (when length > 1). -/
+def normalizeRelativePath (p : String) : String :=
+  let rec stripLeading (fuel : Nat) (s : String) : String :=
+    match fuel with
+    | 0 => s
+    | remaining + 1 =>
+      if s.startsWith "./" then stripLeading remaining (s.drop 2).toString
+      else s
+  let noLead := stripLeading p.length p
+  let base := if !p.isEmpty && noLead.isEmpty then "." else noLead
+  if base.length > 1 && base.endsWith "/" then
+    String.ofList (base.toList.take (base.length - 1))
+  else base
+
+theorem normalizeRelativePath_of_clean (p : String)
+    (hNoLead : p.startsWith "./" = false) (hNoTrail : (p.length > 1 && p.endsWith "/") = false) :
+    normalizeRelativePath p = p := by
+  unfold normalizeRelativePath
+  have hStrip : normalizeRelativePath.stripLeading p.length p = p := by
+    cases hLen : p.length with
+    | zero => rfl
+    | succ n =>
+      unfold normalizeRelativePath.stripLeading
+      simp [hNoLead]
+  simp [hStrip, hNoTrail]
+
 /-- Return `true` iff `path` is excluded by any prefix in `excludes`. -/
 def isExcludedPath (excludes : List String) (path : String) : Bool :=
+  let normPath := normalizeRelativePath path
   excludes.any fun rawPrefix =>
-    let cleaned :=
-      if rawPrefix.length > 1 && rawPrefix.endsWith "/" then
-        String.ofList (rawPrefix.toList.take (rawPrefix.length - 1))
-      else rawPrefix
-    path == cleaned || path.startsWith (cleaned ++ "/")
+    let cleaned := normalizeRelativePath rawPrefix
+    normPath == cleaned || normPath.startsWith (cleaned ++ "/")
 
 /-- Dynamically discover Lean search paths from `LEAN_PATH`, `.lake/build/lib/lean`, and
     all `.lake/packages/*/.lake/build/lib/lean` directories in the current workspace. -/
@@ -902,7 +927,8 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
         | .node _ kind args, acc =>
           let kindStr := kind.toString
           let nowInQuot :=
-            inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+            if (kindStr.splitOn "antiquot").length > 1 then false
+            else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
           let accWithArgs :=
             if kind == ``Parser.Term.app then
               match args[0]?, args[1]? with
@@ -1428,14 +1454,20 @@ def hasSignatureParameterInDecl (environment : Environment) (source filePath : S
     whether any renamed binder is an actual signature parameter of the owning declaration. -/
 def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal newLocal : String)
-    (lineFilter : LocalLineFilter) (vacatedLocals : Std.HashSet String := {})
+    (lineFilter : LocalLineFilter) (vacatedLocals : Array (String × LocalLineFilter) := #[])
     (excludedChildRanges : Array (Nat × Nat) := #[]) :
     IO (Except String (FileRenamePlan × Bool)) := do
   match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine excludedChildRanges with
   | .error msg => return .error msg
   | .ok groups =>
-    if newLocal != oldLocal && !vacatedLocals.contains newLocal &&
-        groups.any (fun g => g.name == newLocal) then
+    let isGroupVacated (g : LocalFVarGroup) : Bool :=
+      vacatedLocals.any fun (vName, vf) =>
+        vName == g.name &&
+          (match vf with
+           | .unique | .all => true
+           | .atLine l => g.defLine == l)
+    if newLocal != oldLocal &&
+        groups.any (fun g => g.name == newLocal && !isGroupVacated g) then
       return .error s!"Collision: local binder `{newLocal}` already exists in this declaration in `{filePath}`."
     match selectLocalGroups groups oldLocal lineFilter filePath with
     | .error msg => return .error msg

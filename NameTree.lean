@@ -1149,32 +1149,6 @@ def splitLocalBinder (text : String) : String × Option String :=
     else (text, none)
   | _ => (text, none)
 
-/-- Normalize a relative file/directory path by stripping repeated leading `"./"` prefixes
-    and any trailing `"/"` (when length > 1). -/
-def normalizeRelativePath (p : String) : String :=
-  let rec stripLeading (fuel : Nat) (s : String) : String :=
-    match fuel with
-    | 0 => s
-    | remaining + 1 =>
-      if s.startsWith "./" then stripLeading remaining (s.drop 2).toString
-      else s
-  let noLead := stripLeading p.length p
-  if noLead.length > 1 && noLead.endsWith "/" then
-    String.ofList (noLead.toList.take (noLead.length - 1))
-  else noLead
-
-theorem normalizeRelativePath_of_clean (p : String)
-    (hNoLead : p.startsWith "./" = false) (hNoTrail : (p.length > 1 && p.endsWith "/") = false) :
-    normalizeRelativePath p = p := by
-  unfold normalizeRelativePath
-  have hStrip : normalizeRelativePath.stripLeading p.length p = p := by
-    cases hLen : p.length with
-    | zero => rfl
-    | succ n =>
-      unfold normalizeRelativePath.stripLeading
-      simp [hNoLead]
-  simp [hStrip, hNoTrail]
-
 /-- Parse a unified `<target>` string into `ParsedTarget`. -/
 def parseTarget (raw : String) : ParsedTarget :=
   let (withoutLine, lineHint) := splitLineHint raw
@@ -1667,7 +1641,7 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
 
 /-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
 def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
-    (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Std.HashSet String))
+    (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Array (String × LocalLineFilter)))
     (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
   match resolved with
@@ -1688,7 +1662,7 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
     return .ok (plans, none)
   | .localBinder filePath modName sLine eLine oldLocal lineFilter parentConst? excludedChildren =>
     let scopeKey := s!"{filePath}:{sLine}:{eLine}"
-    let vacatedLocals := vacatedLocalsMap.getD scopeKey {}
+    let vacatedLocals := vacatedLocalsMap.getD scopeKey #[]
     match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter vacatedLocals excludedChildren with
     | .error msg => return .error msg
     | .ok (plan, isSigParam) =>
@@ -1808,7 +1782,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   if let some code ← checkStaleIleans ws allowStale then return code
   let mut resolvedPairs : Array (ResolvedTarget × String) := #[]
   let mut vacatedGlobals : Std.HashSet String := {}
-  let mut vacatedLocalsMap : Std.HashMap String (Std.HashSet String) := {}
+  let mut vacatedLocalsMap : Std.HashMap String (Array (String × LocalLineFilter)) := {}
   let mut vacatedFiles : Std.HashSet String := {}
   let mut claimedGlobals : Std.HashMap String String := {}
   let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
@@ -1873,8 +1847,8 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
             return 1
         claimedLocals := claimedLocals.insert claimKey (rawTarget, oldLocal, lineFilter)
         if newName != oldLocal then
-          let existing := vacatedLocalsMap.getD scopeKey {}
-          vacatedLocalsMap := vacatedLocalsMap.insert scopeKey (existing.insert oldLocal)
+          let existing := vacatedLocalsMap.getD scopeKey #[]
+          vacatedLocalsMap := vacatedLocalsMap.insert scopeKey (existing.push (oldLocal, lineFilter))
       | .fileModule oldFilePath _ =>
         if seenSourceFiles.contains oldFilePath then
           IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of source file `{oldFilePath}`."
