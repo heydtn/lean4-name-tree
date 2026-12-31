@@ -455,6 +455,24 @@ def collectPunnedStructFieldRanges (cmds : Array Syntax) : Std.HashSet (Nat × N
     | _, acc => acc
   cmds.foldl (fun acc cmd => walk cmd acc) {}
 
+/-- Collect exact `(startByte, endByte)` spans of all `.const` usages in `ilean` (optionally
+    excluding `(targetModule, targetConst)`), used to distinguish true punned struct fields
+    `{ x }` (which always carry a `.const` field reference at `(s, e)`) from set literals `{ x }`. -/
+def collectConstUsageRanges (ilean : Server.Ilean) (fileMap : FileMap)
+    (excludeTarget? : Option (String × String) := none) : Std.HashSet (Nat × Nat) :=
+  Std.TreeMap.foldl (init := ({} : Std.HashSet (Nat × Nat))) (fun acc ident refInfo =>
+    match ident with
+    | .const modName constName =>
+      let excluded :=
+        match excludeTarget? with
+        | some (tMod, tConst) => modName == tMod && matchesIleanConstName constName tMod tConst
+        | none => false
+      if excluded then acc
+      else
+        refInfo.usages.foldl (init := acc) fun cur u =>
+          cur.insert (locationToByteRange fileMap u)
+    | .fvar _ _ => acc) ilean.references
+
 /-- Collect byte edits from `locations` in `source` by replacing the matching identifier component,
     expanding punned struct fields `{ oldName }` to `{ newShort := oldShort }` when renaming a
     structure field (`isStructField = true`) or `{ oldShort := newShort }` when renaming a non-field
@@ -682,23 +700,33 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
         (opened, nextAcc)
       | none => (opened, acc)
     else (opened, acc)
-  let rec walkTermOpens (stack : ScopeStack) (opened : List (Nat × List String))
+  let rec walkTermOpens (inQuot : Bool) (stack : ScopeStack) (opened : List (Nat × List String))
       (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
     match stx with
     | .node _ kind args =>
-      if kind == ``Parser.Term.open then
-        let (nextOpened, acc') :=
-          match args[1]? with
-          | some openDecl => checkOpenDecl stack opened openDecl acc
-          | none => (opened, acc)
+      if kind == ``Parser.Term.dynamicQuot then
         if h : 3 < args.size then
-          walkTermOpens stack nextOpened (args[3]'h) acc'
-        else acc'
+          walkTermOpens true stack opened (args[3]'h) acc
+        else acc
       else
-        args.attach.foldl (fun current ⟨child, _⟩ => walkTermOpens stack opened child current) acc
+        let nowInQuot :=
+          if syntaxIsAntiquot stx then false
+          else inQuot || syntaxIsQuot stx
+        if !nowInQuot && kind == ``Parser.Term.open then
+          let (nextOpened, acc') :=
+            match args[1]? with
+            | some openDecl => checkOpenDecl stack opened openDecl acc
+            | none => (opened, acc)
+          if h : 3 < args.size then
+            walkTermOpens false stack nextOpened (args[3]'h) acc'
+          else acc'
+        else
+          args.attach.foldl (fun current ⟨child, _⟩ => walkTermOpens nowInQuot stack opened child current) acc
     | _ => acc
   termination_by sizeOf stx
   decreasing_by
+    · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+      simp_wf; omega
     · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
       simp_wf; omega
     · have := Array.sizeOf_lt_of_mem ‹_›
@@ -751,7 +779,7 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
           | some nsId => checkNsIdent stack opened false nsId acc
           | none => acc
         (stack, opened, acc')
-      else (stack, opened, walkTermOpens stack opened stx acc)
+      else (stack, opened, walkTermOpens false stack opened stx acc)
   let (_, _, edits) := cmds.foldl (init := ([], [], #[])) fun (stack, opened, acc) cmd =>
     walkCmd 64 stack opened cmd acc
   return edits
@@ -891,54 +919,65 @@ def collectKindAttrEditsInSource (environment : Environment) (source filePath ta
           if tParts.isPrefixOf full && tParts.length > openParts.length then
             some (tParts.length - 1 - openParts.length)
           else none
-  let rec walk (fuel : Nat) (stack : ScopeStack) (opened : List (Nat × List String))
+  let rec walk (fuel : Nat) (inQuot : Bool) (stack : ScopeStack) (opened : List (Nat × List String))
       (stx : Syntax) (acc : Array ByteEdit) : ScopeStack × List (Nat × List String) × Array ByteEdit :=
     match fuel with
     | 0 => (stack, opened, acc)
     | remaining + 1 =>
       match stx with
       | .node _ kind args =>
-        if kind == ``Parser.Command.in then
-          match args[0]?, args[2]? with
-          | some hdr, some body =>
-            let (stack1, opened1, acc1) := walk remaining stack opened hdr acc
-            let (_, _, acc2) := walk remaining stack1 opened1 body acc1
-            (stack, opened, acc2)
-          | _, _ => (stack, opened, acc)
-        else if kind == ``Parser.Command.namespace || kind == ``Parser.Command.section then
-          (stepNamespaceStack source stack stx, opened, acc)
-        else if kind == ``Parser.Command.end then
-          let nextStack := stepNamespaceStack source stack stx
-          let nextOpened := opened.filter fun (d, _) => d ≤ scopeDepth nextStack
-          (nextStack, nextOpened, acc)
-        else if kind == ``Parser.Command.open then
-          (stack, stepOpenNamespaces source stack opened stx, acc)
+        if kind == ``Parser.Term.dynamicQuot then
+          match args[3]? with
+          | some body => (stack, opened, (walk remaining true stack opened body acc).2.2)
+          | none => (stack, opened, acc)
         else
-          let acc' :=
-            if kind == ``Parser.Command.macro_rules || kind == ``Parser.Command.elab_rules then
-              match args[4]? with
-              | some optKind =>
-                let optArgs := optKind.getArgs
-                match optArgs[1]?, optArgs[3]? with
-                | some (Syntax.atom _ "kind"), some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
-                  let slice := String.Pos.Raw.extract source startPos endPos
-                  match findKindComponentIdx? stack opened slice with
-                  | some compIdx =>
-                    match replaceComponentAt slice compIdx oldShort newShort with
-                    | some replacement =>
-                      if replacement != slice then
-                        acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
-                      else acc
+          let nowInQuot :=
+            if syntaxIsAntiquot stx then false
+            else inQuot || syntaxIsQuot stx
+          if nowInQuot then
+            let finalAcc := args.foldl (fun current child => (walk remaining true stack opened child current).2.2) acc
+            (stack, opened, finalAcc)
+          else if kind == ``Parser.Command.in then
+            match args[0]?, args[2]? with
+            | some hdr, some body =>
+              let (stack1, opened1, acc1) := walk remaining false stack opened hdr acc
+              let (_, _, acc2) := walk remaining false stack1 opened1 body acc1
+              (stack, opened, acc2)
+            | _, _ => (stack, opened, acc)
+          else if kind == ``Parser.Command.namespace || kind == ``Parser.Command.section then
+            (stepNamespaceStack source stack stx, opened, acc)
+          else if kind == ``Parser.Command.end then
+            let nextStack := stepNamespaceStack source stack stx
+            let nextOpened := opened.filter fun (d, _) => d ≤ scopeDepth nextStack
+            (nextStack, nextOpened, acc)
+          else if kind == ``Parser.Command.open then
+            (stack, stepOpenNamespaces source stack opened stx, acc)
+          else
+            let acc' :=
+              if kind == ``Parser.Command.macro_rules || kind == ``Parser.Command.elab_rules then
+                match args[4]? with
+                | some optKind =>
+                  let optArgs := optKind.getArgs
+                  match optArgs[1]?, optArgs[3]? with
+                  | some (Syntax.atom _ "kind"), some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
+                    let slice := String.Pos.Raw.extract source startPos endPos
+                    match findKindComponentIdx? stack opened slice with
+                    | some compIdx =>
+                      match replaceComponentAt slice compIdx oldShort newShort with
+                      | some replacement =>
+                        if replacement != slice then
+                          acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
+                        else acc
+                      | none => acc
                     | none => acc
-                  | none => acc
-                | _, _ => acc
-              | none => acc
-            else acc
-          let finalAcc := args.foldl (fun current child => (walk remaining stack opened child current).2.2) acc'
-          (stack, opened, finalAcc)
+                  | _, _ => acc
+                | none => acc
+              else acc
+            let finalAcc := args.foldl (fun current child => (walk remaining false stack opened child current).2.2) acc'
+            (stack, opened, finalAcc)
       | _ => (stack, opened, acc)
   let (_, _, edits) := cmds.foldl (init := ([], [], #[])) fun (stack, opened, acc) cmd =>
-    walk 64 stack opened cmd acc
+    walk 64 false stack opened cmd acc
   return edits
 
 /-- Collect cross-file `FileRenamePlan`s for named arguments `(oldLocal := ...)` at all `.ilean`
@@ -1143,7 +1182,11 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       let punnedRanges ←
         if !directLocs.isEmpty && source.contains '{' then
           let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
-          pure (collectPunnedStructFieldRanges cmds)
+          let rawPunned := collectPunnedStructFieldRanges cmds
+          if isStructField then pure rawPunned
+          else
+            let constRanges := collectConstUsageRanges entry.ilean fileMap (some (targetModule, targetConst))
+            pure (rawPunned.fold (init := ({} : Std.HashSet (Nat × Nat))) fun acc rng => if constRanges.contains rng then acc.insert rng else acc)
         else pure {}
       let directEdits := collectEditsFromLocations entryEnv source fileMap directLocs oldShort newShort false punnedRanges isStructField
       let childEdits := collectChildEditsFromLocations entryEnv source fileMap childLocs oldShort newShort
@@ -1540,20 +1583,30 @@ def hasSignatureParameterInDecl (environment : Environment) (source filePath : S
     whether any renamed binder is an actual signature parameter of the owning declaration. -/
 def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal newLocal : String)
-    (lineFilter : LocalLineFilter) (vacatedLocals : Array (String × LocalLineFilter) := #[])
-    (excludedChildRanges : Array (Nat × Nat) := #[]) :
+    (lineFilter : LocalLineFilter)
+    (fileVacatedLocals : Array (Nat × Nat × String × LocalLineFilter) := #[])
+    (excludedChildRanges : Array (Nat × Nat) := #[])
+    (constUsageRanges : Std.HashSet (Nat × Nat) := {}) :
     IO (Except String (FileRenamePlan × Bool)) := do
   match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine excludedChildRanges with
   | .error msg => return .error msg
   | .ok groups =>
-    let isGroupVacated (g : LocalFVarGroup) : Bool :=
-      vacatedLocals.any fun (vName, vf) =>
-        vName == g.name &&
-          (match vf with
-           | .unique | .all => true
-           | .atLine l => g.defLine == l)
+    let matchesVacation (vName : String) (vf : LocalLineFilter) (g : LocalFVarGroup) : Bool :=
+      vName == g.name &&
+        (match vf with
+         | .unique | .all => true
+         | .atLine l => g.defLine == l)
+    let isGroupVacatedInScope (sLine eLine : Nat) (g : LocalFVarGroup) : Bool :=
+      fileVacatedLocals.any fun (vs, ve, vName, vf) =>
+        vs == sLine && ve == eLine && matchesVacation vName vf g
+    let isOuterGroupVacated (g : LocalFVarGroup) : Bool :=
+      fileVacatedLocals.any fun (vs, ve, vName, vf) =>
+        vs ≤ g.defLine && g.defLine ≤ ve &&
+        vs ≤ declStartLine && declEndLine ≤ ve &&
+        (vs != declStartLine || ve != declEndLine) &&
+        matchesVacation vName vf g
     if newLocal != oldLocal &&
-        groups.any (fun g => g.name == newLocal && !isGroupVacated g) then
+        groups.any (fun g => g.name == newLocal && !isGroupVacatedInScope declStartLine declEndLine g) then
       return .error s!"Collision: local binder `{newLocal}` already exists in this declaration in `{filePath}`."
     match selectLocalGroups groups oldLocal lineFilter filePath with
     | .error msg => return .error msg
@@ -1565,14 +1618,16 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
       if let some cachedOutput := (← localFVarFileCache.get)[filePath]? then
         let allGroups := parseLocalFVarOutput cachedOutput 0 1000000000 #[]
         let crossCapture := allGroups.any fun g =>
-          if g.name != newLocal || isGroupVacated g then false
+          if g.name != newLocal then false
           else
             let capturedInChild := excludedChildRanges.any fun (cStart, cEnd) =>
               cStart ≤ g.defLine && g.defLine ≤ cEnd &&
+                !isGroupVacatedInScope cStart cEnd g &&
                 selected.any fun sel => sel.usages.any fun (uStart, _) =>
                   let uLine := (fileMap.toPosition ⟨uStart⟩).line
                   cStart ≤ uLine && uLine ≤ cEnd
             let capturesOuter :=
+              !isOuterGroupVacated g &&
               selected.any (fun sel => g.defStart < sel.defStart) &&
               g.defLine ≤ declStartLine &&
               g.usages.any fun (uStart, _) =>
@@ -1583,9 +1638,10 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
           return .error s!"Collision: renaming `{oldLocal}` to `{newLocal}` in `{filePath}` would capture a binder across a `where`/`let rec` boundary."
       let env ← loadModuleEnvironmentCached moduleName.toString
       let punnedRanges ←
-        if source.contains '{' then
+        if source.contains '{' && !constUsageRanges.isEmpty then
           let cmds ← parseFileCommandsCached env source filePath
-          pure (collectPunnedStructFieldRanges cmds)
+          let rawPunned := collectPunnedStructFieldRanges cmds
+          pure (rawPunned.fold (init := ({} : Std.HashSet (Nat × Nat))) fun acc rng => if constUsageRanges.contains rng then acc.insert rng else acc)
         else pure {}
       let fvarEdits := selected.foldl (init := #[]) fun outer group =>
         let defRepl :=

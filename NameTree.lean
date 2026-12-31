@@ -1587,7 +1587,8 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
 
 /-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
 def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
-    (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Array (String × LocalLineFilter)))
+    (vacatedGlobals : Std.HashSet String)
+    (vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × String × LocalLineFilter)))
     (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
   match resolved with
@@ -1611,9 +1612,14 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
       return .error s!"No `.ilean` references found for `{fullConst}`."
     return .ok (plans, none)
   | .localBinder filePath modName sLine eLine oldLocal lineFilter parentConst? excludedChildren =>
-    let scopeKey := s!"{filePath}:{sLine}:{eLine}"
-    let vacatedLocals := vacatedLocalsMap.getD scopeKey #[]
-    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter vacatedLocals excludedChildren with
+    let fileVacatedLocals := vacatedLocalsByFile.getD filePath #[]
+    let constUsageRanges ←
+      match ws.modules.find? fun e => e.sourcePath == filePath with
+      | some entry =>
+        let source ← IO.FS.readFile filePath
+        pure (collectConstUsageRanges entry.ilean (FileMap.ofString source) none)
+      | none => pure {}
+    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter fileVacatedLocals excludedChildren constUsageRanges with
     | .error msg => return .error msg
     | .ok (plan, isSigParam) =>
       let callerPlans ←
@@ -1735,7 +1741,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   if let some code ← checkStaleIleans ws allowStale then return code
   let mut resolvedPairs : Array (ResolvedTarget × String) := #[]
   let mut vacatedGlobals : Std.HashSet String := {}
-  let mut vacatedLocalsMap : Std.HashMap String (Array (String × LocalLineFilter)) := {}
+  let mut vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × String × LocalLineFilter)) := {}
   let mut vacatedFiles : Std.HashSet String := {}
   let mut claimedGlobals : Std.HashMap String String := {}
   let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
@@ -1801,8 +1807,8 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
             return 1
         claimedLocals := claimedLocals.insert claimKey (rawTarget, oldLocal, lineFilter)
         if newName != oldLocal then
-          let existing := vacatedLocalsMap.getD scopeKey #[]
-          vacatedLocalsMap := vacatedLocalsMap.insert scopeKey (existing.push (oldLocal, lineFilter))
+          let existing := vacatedLocalsByFile.getD filePath #[]
+          vacatedLocalsByFile := vacatedLocalsByFile.insert filePath (existing.push (sLine, eLine, oldLocal, lineFilter))
       | .fileModule oldFilePath _ =>
         if seenSourceFiles.contains oldFilePath then
           IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of source file `{oldFilePath}`."
@@ -1819,7 +1825,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   let mut allPlans : Array FileRenamePlan := #[]
   let mut fileRenames : Array (String × String) := #[]
   for (resolved, newName) in resolvedPairs do
-    match ← planResolvedRename ws resolved newName vacatedGlobals vacatedLocalsMap vacatedFiles with
+    match ← planResolvedRename ws resolved newName vacatedGlobals vacatedLocalsByFile vacatedFiles with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok (plans, fileMove?) =>
       allPlans := allPlans ++ plans
