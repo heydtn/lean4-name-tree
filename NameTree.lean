@@ -1219,7 +1219,7 @@ inductive ResolvedTarget where
 
 /-- Find all workspace modules declaring `declare_syntax_cat <categoryName>` using Lean's real
     `Parser.parseCommand` AST. -/
-unsafe def findSyntaxCategoryInWorkspace (ileans : Array LoadedModuleIlean) (fileHint? : Option String)
+def findSyntaxCategoryInWorkspace (ileans : Array LoadedModuleIlean) (fileHint? : Option String)
     (categoryName : String) : IO (Array (String × String × Nat)) := do
   let mut hits : Array (String × String × Nat) := #[]
   for entry in ileans do
@@ -1306,7 +1306,7 @@ def collectSyntaxCategoryEditsInSource (environment : Environment) (source fileP
   return cmds.foldl (fun acc cmd => walk cmd acc) #[]
 
 /-- Collect cross-file `FileRenamePlan`s for renaming a `declare_syntax_cat` identifier. -/
-unsafe def collectSyntaxCategoryRenamePlans (ileans : Array LoadedModuleIlean) (oldCat newCat : String) :
+def collectSyntaxCategoryRenamePlans (ileans : Array LoadedModuleIlean) (oldCat newCat : String) :
     IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
   for entry in ileans do
@@ -1370,7 +1370,7 @@ def findGlobalCandidatesInIleans (ileans : Array LoadedModuleIlean)
     - `<file.lean>` → `.fileModule`
     - `<decl>` (`.` hierarchy) → `.globalDecl` (type, def, theorem, field, ctor, `where`-helper)
     - `<decl>#<local>[@<line>]` → `.localBinder` strictly inside `<decl>` -/
-unsafe def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTarget) :
+def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTarget) :
     IO (Except String ResolvedTarget) := do
   match target.fileHint?, target.symbol?, target.localBinder? with
   | some filePath, none, none =>
@@ -1567,7 +1567,7 @@ def executeListCommand (rawTarget : String) (jsonOutput : Bool) : IO UInt32 := d
     return 0
 
 /-- Execute `name-tree refs [--json] <target>`. -/
-unsafe def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
+def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
     (excludes : List String) (allowStale : Bool) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
   if let some code ← checkStaleIleans ws allowStale then return code
@@ -1605,7 +1605,7 @@ unsafe def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
       return 0
 
 /-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
-unsafe def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
+def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
     (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Std.HashSet String))
     (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
@@ -1726,7 +1726,7 @@ def executeUndoCommand : IO UInt32 := do
 
 /-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass,
     checking intra-batch and cross-module workspace collisions before planning or writing edits. -/
-unsafe def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
+def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     (excludes : List String) (allowStale : Bool) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
   if let some code ← checkStaleIleans ws allowStale then return code
@@ -1814,7 +1814,7 @@ end NameTree
 
 open NameTree in
 unsafe def main (arguments : List String) : IO UInt32 := do
-  Lean.enableInitializersExecution
+  enableInitRef.set Lean.enableInitializersExecution
   match parseArguments arguments with
   | .error message =>
     IO.eprintln s!"[name-tree] Error: {message}"

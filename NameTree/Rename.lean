@@ -454,16 +454,20 @@ initialize modEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
 /-- Per-process cache of `Parser.parseCommand` syntax trees per source file path. -/
 initialize parsedCommandsCache : IO.Ref (Std.HashMap String (Array Syntax)) ← IO.mkRef {}
 
+/-- Hook populated once in `main` with `Lean.enableInitializersExecution` so `loadModuleEnvironmentCached`
+    and every rename helper stay completely safe (only `main` is `unsafe`). -/
+initialize enableInitRef : IO.Ref (IO Unit) ← IO.mkRef (pure ())
+
 /-- Load (or fetch from cache) the compiled `Environment` for `moduleNameStr` with `loadExts := true`
     so `Parser.parseCommand` has `parserExtension` (all notations and custom `syntax` rules). -/
-unsafe def loadModuleEnvironmentCached (moduleNameStr : String) : IO Environment := do
+def loadModuleEnvironmentCached (moduleNameStr : String) : IO Environment := do
   let cached ← modEnvCache.get
   match cached[moduleNameStr]? with
   | some env => return env
   | none =>
     let searchPaths ← discoverLeanSearchPaths
     initSearchPath (← findSysroot) searchPaths
-    Lean.enableInitializersExecution
+    (← enableInitRef.get)
     let loaded ← importModules #[{ module := moduleNameStr.toName, importAll := true }] {} (loadExts := true) (level := .private)
     modEnvCache.modify fun m => m.insert moduleNameStr loaded
     return loaded
@@ -523,7 +527,7 @@ def collectKindAttrEditsInSource (environment : Environment) (source filePath ta
   return cmds.foldl (fun acc cmd => walk cmd acc) #[]
 
 /-- Collect all cross-file `FileRenamePlan`s for renaming global constant `targetModule`/`targetConst`. -/
-unsafe def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedModuleIlean)
+def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedModuleIlean)
     (targetModule targetConst oldShort newShort : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
   for entry in ileans do
@@ -797,7 +801,7 @@ def collectSpecializeAttrEdits (environment : Environment) (source filePath : St
 /-- Collect cross-file `FileRenamePlan`s for named arguments `(oldLocal := ...)` at all `.ilean`
     call sites of `(parentMod, parentConst)` using Lean's real `Parser.parseCommand` `Term.app` +
     `Term.namedArgument` `Syntax` AST. -/
-unsafe def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
+def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     (parentMod parentConst oldLocal newLocal : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
   let key : Lsp.RefIdent := .const parentMod parentConst
@@ -847,7 +851,7 @@ unsafe def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
 
 /-- Collect exact `FVarId`-scoped byte edits for renaming a local parameter/variable, rejecting
     shadowing ambiguity and local capture collisions (ignoring locals vacated in the same batch). -/
-unsafe def collectLocalRenamePlan (filePath : String) (moduleName : Name)
+def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal newLocal : String)
     (lineFilter : LocalLineFilter) (vacatedLocals : Std.HashSet String := {}) :
     IO (Except String FileRenamePlan) := do
