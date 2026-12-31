@@ -1610,7 +1610,7 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
       let isSelectedGroup (g : LocalFVarGroup) : Bool :=
         selected.any fun sel => sel.defStart == g.defStart && sel.defEnd == g.defEnd
       if newLocal != oldLocal &&
-          groups.any (fun g => !isSelectedGroup g && effectiveName g == newLocal) then
+          groups.any (fun g => !isSelectedGroup g && g.name != oldLocal && effectiveName g == newLocal) then
         return .error s!"Collision: local binder `{newLocal}` already exists in this declaration in `{filePath}`."
       if newLocal == oldLocal then
         return .ok ({ filePath, edits := #[] }, false)
@@ -1619,7 +1619,7 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
       if let some cachedOutput := (← localFVarFileCache.get)[filePath]? then
         let allGroups := parseLocalFVarOutput cachedOutput 0 1000000000 #[]
         let crossCapture := allGroups.any fun g =>
-          if isSelectedGroup g || effectiveName g != newLocal then false
+          if isSelectedGroup g || g.name == oldLocal || effectiveName g != newLocal then false
           else
             let capturedInChild := excludedChildRanges.any fun (cStart, cEnd) =>
               cStart ≤ g.defLine && g.defLine ≤ cEnd &&
