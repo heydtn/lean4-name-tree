@@ -898,10 +898,19 @@ def isPrivateTargetInIleans (ileans : Array LoadedModuleIlean)
     let hasPub := (e.ilean.references.get? (.const targetModule targetConst)).bind (·.definition?) |>.isSome
     hasPriv && !hasPub
 
+/-- Return `true` iff `modName`'s `.ilean` defines a `private` declaration named `targetConst`. -/
+def moduleDefinesPrivateConst (ileans : Array LoadedModuleIlean)
+    (modName targetConst : String) : Bool :=
+  match ileans.find? fun e => e.ilean.module.toString == modName with
+  | none => false
+  | some e =>
+    (e.ilean.references.get? (.const modName s!"_private.{modName}.0.{targetConst}")).bind (·.definition?) |>.isSome
+
 /-- Compute the composed post-batch user-facing constant name for `(cPriv, cMod, userConst)` under
     all global renames `(rPriv, rMod, rFull, rNewShort)` in `batchGlobals`, applying every matching
     prefix/exact rename at its exact dot-component index. -/
-def effectiveGlobalName (batchGlobals : Array (Bool × String × String × String))
+def effectiveGlobalName (ileans : Array LoadedModuleIlean)
+    (batchGlobals : Array (Bool × String × String × String))
     (cPriv : Bool) (cMod userConst : String) : String :=
   let parts := userConst.splitOn "."
   let updated :=
@@ -911,7 +920,7 @@ def effectiveGlobalName (batchGlobals : Array (Bool × String × String × Strin
       let matchesVis :=
         if isExact then cMod == rMod && cPriv == rPriv
         else if rPriv then cMod == rMod && cPriv
-        else cMod == rMod || !cPriv
+        else cMod == rMod || !cPriv || !moduleDefinesPrivateConst ileans cMod rFull
       if (isExact || isChild) && matchesVis then
         let rParts := rFull.splitOn "."
         if rParts.length > 0 && rParts.length ≤ curParts.length then
@@ -939,7 +948,7 @@ def findBatchGlobalCollisions? (ileans : Array LoadedModuleIlean)
               let userConst :=
                 if isPriv then (constName.drop privPrefix.length).toString
                 else constName
-              let eff := effectiveGlobalName batchGlobals isPriv entryMod userConst
+              let eff := effectiveGlobalName ileans batchGlobals isPriv entryMod userConst
               innerAcc.push (isPriv, entryMod, userConst, eff)
             else innerAcc
           | .fvar _ _ => innerAcc
@@ -1151,20 +1160,22 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
 /-- If `targetConst` is a field of a structure or class (public or `private`) in `targetModule`,
     return its constructor constant name (e.g. `Foo.Bar.mk`) so renaming the field also updates
     constructor named arguments `Bar.mk (field := ...)`. -/
-def structureCtorForField? (targetModule targetConst oldShort : String) : IO (Option String) := do
+def structureCtorForField? (targetModule targetConst oldShort : String)
+    (isPrivateTarget : Bool := false) : IO (Option String) := do
   match (targetConst.splitOn ".").reverse with
   | last :: revParent =>
     if last != oldShort || revParent.isEmpty then return none
     let parentStr := String.intercalate "." revParent.reverse
     let parentName := parentStr.toName
+    let privName := s!"_private.{targetModule}.0.{parentStr}".toName
     let env ← loadModuleEnvironmentCached targetModule
+    let (firstCand, secondCand) := if isPrivateTarget then (privName, parentName) else (parentName, privName)
     let resolved? : Option (Name × StructureInfo) :=
-      match Lean.getStructureInfo? env parentName with
-      | some sInfo => some (parentName, sInfo)
+      match Lean.getStructureInfo? env firstCand with
+      | some sInfo => some (firstCand, sInfo)
       | none =>
-        let privName := s!"_private.{targetModule}.0.{parentStr}".toName
-        match Lean.getStructureInfo? env privName with
-        | some sInfo => some (privName, sInfo)
+        match Lean.getStructureInfo? env secondCand with
+        | some sInfo => some (secondCand, sInfo)
         | none => none
     match resolved? with
     | none => return none
@@ -1204,13 +1215,16 @@ def collectChildEditsFromLocations (environment : Environment) (source : String)
 def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
     (targetModule targetConst oldShort newShort : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
-  let ctorOpt ← structureCtorForField? targetModule targetConst oldShort
+  let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
+  let ctorOpt ← structureCtorForField? targetModule targetConst oldShort isPrivateTarget
   let isStructField := ctorOpt.isSome
   let targetPartsLen := (targetConst.splitOn ".").length
-  let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
   for entry in ileans do
-    if isPrivateTarget && entry.ilean.module.toString != targetModule then
+    let entryMod := entry.ilean.module.toString
+    if isPrivateTarget && entryMod != targetModule then
       continue
+    let shadowedByLocalPrivate :=
+      !isPrivateTarget && entryMod != targetModule && moduleDefinesPrivateConst ileans entryMod targetConst
     let mut directLocs : Array Lsp.RefInfo.Location := #[]
     let mut childLocs : Array (Lsp.RefInfo.Location × Nat) := #[]
     for (ident, refInfo) in entry.ilean.references do
@@ -1223,7 +1237,8 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             (if isPrivateTarget then
                modName == targetModule && constName.startsWith s!"_private.{targetModule}.0."
              else
-               modName == targetModule || !constName.startsWith s!"_private.{modName}.0.") then
+               modName == targetModule || !constName.startsWith s!"_private.{modName}.0." ||
+                 !moduleDefinesPrivateConst ileans modName targetConst) then
           let privPrefix := s!"_private.{modName}.0."
           let userChild :=
             if constName.startsWith privPrefix then (constName.drop privPrefix.length).toString
@@ -1234,15 +1249,16 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             for u in refInfo.usages do childLocs := childLocs.push (u, suffixLen)
       | .fvar _ _ => pure ()
     let source ← IO.FS.readFile entry.sourcePath
-    let hasQuotCandidate := source.contains '`' && (source.splitOn targetConst).length > 1
-    let hasKindCandidate := (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
+    let hasQuotCandidate := !shadowedByLocalPrivate && source.contains '`' && (source.splitOn targetConst).length > 1
+    let hasKindCandidate := !shadowedByLocalPrivate && (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
     let hasNsCandidate :=
+      !shadowedByLocalPrivate &&
       (source.splitOn oldShort).length > 1 &&
       ((source.splitOn "namespace").length > 1 || (source.splitOn "open").length > 1 ||
        (source.splitOn "export").length > 1)
     if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate || hasKindCandidate || hasNsCandidate then
       let fileMap := FileMap.ofString source
-      let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString
+      let entryEnv ← loadModuleEnvironmentCached entryMod
       let punnedRanges ←
         if !directLocs.isEmpty && source.contains '{' then
           let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
@@ -1255,7 +1271,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       let directEdits := collectEditsFromLocations entryEnv source fileMap directLocs oldShort newShort false punnedRanges isStructField
       let childEdits := collectChildEditsFromLocations entryEnv source fileMap childLocs oldShort newShort
       let nsEdits ←
-        if !hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty then pure #[]
+        if shadowedByLocalPrivate || (!hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty) then pure #[]
         else collectNamespaceCommandEdits entryEnv source entry.sourcePath targetConst oldShort newShort
       let quotEdits ←
         if !hasQuotCandidate then pure #[]
