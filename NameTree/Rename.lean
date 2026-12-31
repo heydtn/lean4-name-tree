@@ -618,7 +618,10 @@ def collectSyntaxQuotationEdits (environment : Environment) (source filePath tar
         if isExact || isChild then
           let replaced? :=
             if isExact then replaceLastIdentifierComponent slice oldShort newShort
-            else replaceDottedComponent slice oldShort newShort
+            else
+              let targetPartsLen := (targetConst.splitOn ".").length
+              if targetPartsLen > 0 then replaceComponentAt slice (targetPartsLen - 1) oldShort newShort
+              else none
           match replaced? with
           | some replacement =>
             if replacement != slice then
@@ -904,15 +907,39 @@ def structureCtorForField? (targetModule targetConst oldShort : String) : IO (Op
       else return none
   | [] => return none
 
+/-- Collect byte edits for child-constant locations `(location, suffixLen)` where `suffixLen ≥ 1`
+    is the number of dot-components after `targetConst` in the child's full constant name, replacing
+    ONLY the component at index `parts.length - 1 - suffixLen` (preventing corruption of same-named
+    ancestor or child components like `Expr.Expr.val` or `Foo.Foo`). -/
+def collectChildEditsFromLocations (source : String) (fileMap : FileMap)
+    (locations : Array (Lsp.RefInfo.Location × Nat)) (oldShort newShort : String) : Array ByteEdit :=
+  locations.foldl (init := #[]) fun edits (location, suffixLen) =>
+    let (startByte, endByte) := locationToByteRange fileMap location
+    if startByte < endByte && endByte ≤ source.utf8ByteSize then
+      let slice := String.Pos.Raw.extract source ⟨startByte⟩ ⟨endByte⟩
+      let parts := slice.splitOn "."
+      if parts.length > suffixLen then
+        let targetIdx := parts.length - 1 - suffixLen
+        if parts[targetIdx]? == some oldShort then
+          match replaceComponentAt slice targetIdx oldShort newShort with
+          | some replacement =>
+            if replacement != slice then edits.push { startByte, endByte, replacement }
+            else edits
+          | none => edits
+        else edits
+      else edits
+    else edits
+
 /-- Collect all cross-file `FileRenamePlan`s for renaming global constant `targetModule`/`targetConst`. -/
 def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
     (targetModule targetConst oldShort newShort : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
   let ctorOpt ← structureCtorForField? targetModule targetConst oldShort
   let isStructField := ctorOpt.isSome
+  let targetPartsLen := (targetConst.splitOn ".").length
   for entry in ileans do
     let mut directLocs : Array Lsp.RefInfo.Location := #[]
-    let mut childLocs : Array Lsp.RefInfo.Location := #[]
+    let mut childLocs : Array (Lsp.RefInfo.Location × Nat) := #[]
     for (ident, refInfo) in entry.ilean.references do
       match ident with
       | .const modName constName =>
@@ -920,8 +947,14 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
           if let some defLoc := refInfo.definition? then directLocs := directLocs.push defLoc
           directLocs := directLocs ++ refInfo.usages
         else if isChildOfIleanConstName constName modName targetConst then
-          if let some defLoc := refInfo.definition? then childLocs := childLocs.push defLoc
-          childLocs := childLocs ++ refInfo.usages
+          let privPrefix := s!"_private.{modName}.0."
+          let userChild :=
+            if constName.startsWith privPrefix then (constName.drop privPrefix.length).toString
+            else constName
+          let suffixLen := (userChild.splitOn ".").length - targetPartsLen
+          if suffixLen > 0 then
+            if let some defLoc := refInfo.definition? then childLocs := childLocs.push (defLoc, suffixLen)
+            for u in refInfo.usages do childLocs := childLocs.push (u, suffixLen)
       | .fvar _ _ => pure ()
     let source ← IO.FS.readFile entry.sourcePath
     let hasQuotCandidate := source.contains '`' && (source.splitOn targetConst).length > 1
@@ -939,7 +972,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
           pure (collectPunnedStructFieldRanges cmds)
         else pure {}
       let directEdits := collectEditsFromLocations source fileMap directLocs oldShort newShort false punnedRanges isStructField
-      let childEdits := collectEditsFromLocations source fileMap childLocs oldShort newShort true
+      let childEdits := collectChildEditsFromLocations source fileMap childLocs oldShort newShort
       let nsEdits ←
         if !hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty then pure #[]
         else collectNamespaceCommandEdits entryEnv source entry.sourcePath targetConst oldShort newShort

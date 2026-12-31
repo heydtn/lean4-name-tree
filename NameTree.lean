@@ -1746,21 +1746,32 @@ def executeUndoCommand : IO UInt32 := do
     IO.eprintln "[name-tree] Error: No undo snapshot found in `.lake/name-tree-undo/`."
     return 1
   let text ← IO.FS.readFile manifestPath
-  let mut restored : Nat := 0
+  let mut moves : Array (String × String) := #[]
+  let mut files : Array (String × String) := #[]
   for rawLine in text.splitOn "\n" do
     match rawLine.splitOn "\t" with
-    | ["MOVE", oldP, newP] =>
-      if ← (newP : System.FilePath).pathExists then
-        IO.FS.rename newP oldP
-    | ["FILE", origPath, backupName] =>
-      let backupPath := s!"{undoSnapshotDir}/{backupName}"
-      if ← (backupPath : System.FilePath).pathExists then
-        if let some parent := (origPath : System.FilePath).parent then
-          IO.FS.createDirAll parent
-        let bytes ← IO.FS.readBinFile backupPath
-        IO.FS.writeBinFile origPath bytes
-        restored := restored + 1
+    | ["MOVE", oldP, newP] => if oldP != newP then moves := moves.push (oldP, newP)
+    | ["FILE", origPath, backupName] => files := files.push (origPath, backupName)
     | _ => pure ()
+  -- Replay all MOVE entries first via two-phase temp renames (handles cyclic moves and prevents
+  -- MOVE from overwriting restored FILE contents when a file was both edited and renamed).
+  let mut stagedMoves : Array (String × String) := #[]
+  for (oldP, newP) in moves do
+    if ← (newP : System.FilePath).pathExists then
+      let tmpP := newP ++ ".name-tree-undo-tmp"
+      IO.FS.rename newP tmpP
+      stagedMoves := stagedMoves.push (tmpP, oldP)
+  for (tmpP, oldP) in stagedMoves do
+    IO.FS.rename tmpP oldP
+  let mut restored : Nat := 0
+  for (origPath, backupName) in files do
+    let backupPath := s!"{undoSnapshotDir}/{backupName}"
+    if ← (backupPath : System.FilePath).pathExists then
+      if let some parent := (origPath : System.FilePath).parent then
+        IO.FS.createDirAll parent
+      let bytes ← IO.FS.readBinFile backupPath
+      IO.FS.writeBinFile origPath bytes
+      restored := restored + 1
   IO.FS.removeDirAll undoSnapshotDir
   IO.println s!"[name-tree] Restored {restored} file(s) from undo snapshot."
   return 0
@@ -1845,8 +1856,15 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     match ← applyRenamePlans allPlans with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok report =>
+      -- Two-phase temp rename prevents cyclic/chained batch moves (`A->B, B->A`) from clobbering files.
+      let mut stagedRenames : Array (String × String × String) := #[]
       for (oldP, newP) in fileRenames do
-        IO.FS.rename oldP newP
+        if oldP != newP then
+          let tmpP := oldP ++ ".name-tree-tmp"
+          IO.FS.rename oldP tmpP
+          stagedRenames := stagedRenames.push (oldP, tmpP, newP)
+      for (oldP, tmpP, newP) in stagedRenames do
+        IO.FS.rename tmpP newP
         IO.println s!"[name-tree] Renamed file `{oldP}` -> `{newP}`"
       IO.println s!"[name-tree] Applied {report.editsApplied} edit(s) across {report.filesTouched} file(s)."
       return 0
