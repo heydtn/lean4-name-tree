@@ -473,6 +473,26 @@ def collectConstUsageRanges (ilean : Server.Ilean) (fileMap : FileMap)
           cur.insert (locationToByteRange fileMap u)
     | .fvar _ _ => acc) ilean.references
 
+/-- Compute a `ByteEdit` targeting ONLY the exact UTF-8 byte subrange of dot-separated component
+    `compIdx` inside `slice` (starting at `startByte`), returning `some edit` iff that component
+    equals `oldShort` and `oldShort != newShort`. Emitting per-component subranges keeps parent and
+    child renames in `--batch` strictly disjoint on qualified names like `Foo.bar`. -/
+def componentByteEdit? (startByte : Nat) (slice : String) (compIdx : Nat)
+    (oldShort newShort : String) : Option ByteEdit :=
+  if oldShort == newShort then none
+  else
+    let rec go : List String → Nat → Nat → Option ByteEdit
+      | [], _, _ => none
+      | part :: rest, idx, byteOff =>
+        let partBytes := part.utf8ByteSize
+        if idx == compIdx then
+          if part == oldShort then
+            some { startByte := startByte + byteOff, endByte := startByte + byteOff + partBytes, replacement := newShort }
+          else none
+        else
+          go rest (idx + 1) (byteOff + partBytes + 1)
+    go (slice.splitOn ".") 0 0
+
 /-- Collect byte edits from `locations` in `source` by replacing the matching identifier component,
     expanding punned struct fields `{ oldName }` to `{ newShort := oldShort }` when renaming a
     structure field (`isStructField = true`) or `{ oldShort := newShort }` when renaming a non-field
@@ -486,20 +506,23 @@ def collectEditsFromLocations (environment : Environment) (source : String) (fil
     if startByte < endByte && endByte ≤ source.utf8ByteSize then
       let slice := String.Pos.Raw.extract source ⟨startByte⟩ ⟨endByte⟩
       if !isDottedIdentifierSlice environment slice then edits
-      else
-        let replaced? :=
-          if replaceAnyComponent then replaceDottedComponent slice oldShort newShort
-          else replaceLastIdentifierComponent slice oldShort newShort
-        match replaced? with
-        | some replacement =>
-          if replacement != slice then
-            let finalReplacement :=
-              if !replaceAnyComponent && slice == oldShort && punnedRanges.contains (startByte, endByte) then
-                if isStructField then s!"{newShort} := {oldShort}" else s!"{oldShort} := {newShort}"
-              else replacement
-            edits.push { startByte, endByte, replacement := finalReplacement }
+      else if !replaceAnyComponent then
+        if slice == oldShort && oldShort != newShort && punnedRanges.contains (startByte, endByte) then
+          let repl := if isStructField then s!"{newShort} := {oldShort}" else s!"{oldShort} := {newShort}"
+          edits.push { startByte, endByte, replacement := repl }
+        else
+          let parts := slice.splitOn "."
+          if parts.length > 0 then
+            match componentByteEdit? startByte slice (parts.length - 1) oldShort newShort with
+            | some edit => edits.push edit
+            | none => edits
           else edits
-        | none => edits
+      else
+        let parts := slice.splitOn "."
+        (List.range parts.length).foldl (init := edits) fun acc idx =>
+          match componentByteEdit? startByte slice idx oldShort newShort with
+          | some edit => acc.push edit
+          | none => acc
     else edits
 
 /-- A scope frame pushed by `namespace` (`isNamespace = true`) or `section` (`isNamespace = false`). -/
@@ -661,11 +684,8 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
               else none
       match compIdx? with
       | some compIdx =>
-        match replaceComponentAt slice compIdx oldShort newShort with
-        | some replacement =>
-          if replacement != slice then
-            acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
-          else acc
+        match componentByteEdit? startPos.byteIdx slice compIdx oldShort newShort with
+        | some edit => acc.push edit
         | none => acc
       | none => acc
     | _ => acc
@@ -801,17 +821,18 @@ def collectSyntaxQuotationEdits (environment : Environment) (source filePath tar
         let isExact := slice == targetConst
         let isChild := slice.startsWith (targetConst ++ ".")
         if isExact || isChild then
-          let replaced? :=
-            if isExact then replaceLastIdentifierComponent slice oldShort newShort
-            else
-              let targetPartsLen := (targetConst.splitOn ".").length
-              if targetPartsLen > 0 then replaceComponentAt slice (targetPartsLen - 1) oldShort newShort
-              else none
-          match replaced? with
-          | some replacement =>
-            if replacement != slice then
-              acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
-            else acc
+          let targetPartsLen := (targetConst.splitOn ".").length
+          let compIdx? :=
+            if isExact then
+              let partsLen := (slice.splitOn ".").length
+              if partsLen > 0 then some (partsLen - 1) else none
+            else if targetPartsLen > 0 then some (targetPartsLen - 1)
+            else none
+          match compIdx? with
+          | some compIdx =>
+            match componentByteEdit? startPos.byteIdx slice compIdx oldShort newShort with
+            | some edit => acc.push edit
+            | none => acc
           | none => acc
         else acc
     | .node _ kind args =>
@@ -886,6 +907,31 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
   if newFull == targetConst then none
   else
     let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
+    let childTargets : Array (Bool × String × String) :=
+      ileans.foldl (init := #[(isPrivateTarget, targetModule, newFull)]) fun acc entry =>
+        let entryMod := entry.ilean.module.toString
+        if isPrivateTarget && entryMod != targetModule then acc
+        else
+          entry.ilean.references.foldl (init := acc) fun innerAcc ident refInfo =>
+            match ident with
+            | .const modName constName =>
+              if modName == entryMod && refInfo.definition?.isSome &&
+                  isChildOfIleanConstName constName modName targetConst &&
+                  (if isPrivateTarget then
+                     modName == targetModule && constName.startsWith s!"_private.{targetModule}.0."
+                   else
+                     modName == targetModule || !constName.startsWith s!"_private.{modName}.0.") then
+                let privPrefix := s!"_private.{modName}.0."
+                let isChildPriv := constName.startsWith privPrefix
+                let userChild :=
+                  if isChildPriv then (constName.drop privPrefix.length).toString
+                  else constName
+                if vacatedGlobals.contains s!"{modName}:{userChild}" then innerAcc
+                else
+                  let suffix := (userChild.drop (targetConst.length + 1)).toString
+                  innerAcc.push (isChildPriv, modName, newFull ++ "." ++ suffix)
+              else innerAcc
+            | .fvar _ _ => innerAcc
     ileans.foldl (init := none) fun found entry =>
       match found with
       | some msg => some msg
@@ -898,20 +944,21 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
             match ident with
             | .const modName constName =>
               if modName == entryMod && refInfo.definition?.isSome then
-                let collidesSameMod :=
-                  entryMod == targetModule &&
-                    matchesIleanConstName constName targetModule newFull &&
-                    !vacatedGlobals.contains s!"{entryMod}:{newFull}"
-                let collidesOtherMod :=
-                  !isPrivateTarget &&
-                    entryMod != targetModule &&
-                    constName == newFull &&
-                    !vacatedGlobals.contains s!"{entryMod}:{newFull}"
-                if collidesSameMod then
-                  some s!"Collision: `{newFull}` already exists in module `{targetModule}`."
-                else if collidesOtherMod then
-                  some s!"Collision: `{newFull}` already exists in workspace module `{entryMod}`."
-                else none
+                childTargets.findSome? fun (candPriv, candMod, candFull) =>
+                  let collidesSameMod :=
+                    entryMod == candMod &&
+                      matchesIleanConstName constName candMod candFull &&
+                      !vacatedGlobals.contains s!"{entryMod}:{candFull}"
+                  let collidesOtherMod :=
+                    !candPriv &&
+                      entryMod != candMod &&
+                      constName == candFull &&
+                      !vacatedGlobals.contains s!"{entryMod}:{candFull}"
+                  if collidesSameMod then
+                    some s!"Collision: `{candFull}` already exists in module `{candMod}`."
+                  else if collidesOtherMod then
+                    some s!"Collision: `{candFull}` already exists in workspace module `{entryMod}`."
+                  else none
               else none
             | .fvar _ _ => none
 
@@ -977,11 +1024,8 @@ def collectKindAttrEditsInSource (environment : Environment) (source filePath ta
                     let slice := String.Pos.Raw.extract source startPos endPos
                     match findKindComponentIdx? stack opened slice with
                     | some compIdx =>
-                      match replaceComponentAt slice compIdx oldShort newShort with
-                      | some replacement =>
-                        if replacement != slice then
-                          acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
-                        else acc
+                      match componentByteEdit? startPos.byteIdx slice compIdx oldShort newShort with
+                      | some edit => acc.push edit
                       | none => acc
                     | none => acc
                   | _, _ => acc
@@ -1137,13 +1181,9 @@ def collectChildEditsFromLocations (environment : Environment) (source : String)
         let parts := slice.splitOn "."
         if parts.length > suffixLen then
           let targetIdx := parts.length - 1 - suffixLen
-          if parts[targetIdx]? == some oldShort then
-            match replaceComponentAt slice targetIdx oldShort newShort with
-            | some replacement =>
-              if replacement != slice then edits.push { startByte, endByte, replacement }
-              else edits
-            | none => edits
-          else edits
+          match componentByteEdit? startByte slice targetIdx oldShort newShort with
+          | some edit => edits.push edit
+          | none => edits
         else edits
     else edits
 
@@ -1577,9 +1617,8 @@ def hasSignatureParameterInDecl (environment : Environment) (source filePath : S
             if nodeStartsAtDeclLine stx || nodeStartsAtDeclLine letDecl then
               match letDecl.getArgs[0]? with
               | some letIdDecl =>
-                match letIdDecl.getArgs[1]? with
-                | some bindersStx => sigContainsSelected bindersStx
-                | none => false
+                (letIdDecl.getArgs[1]?.map sigContainsSelected |>.getD false) ||
+                (letIdDecl.getArgs[2]?.map sigContainsSelected |>.getD false)
               | none => false
             else false
           | none => false
