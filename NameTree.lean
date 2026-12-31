@@ -75,11 +75,12 @@ theorem nodeKindLabel_injective (first second : NodeKind)
 /-- A single node in the extracted naming tree. -/
 inductive TreeNode where
   | mk (kind : NodeKind) (name : String) (line : Nat) (children : List TreeNode)
+      (isMonadParameter : Bool := false)
   deriving Repr
 
 /-- Total number of nodes in a `TreeNode` (always `≥ 1`). -/
 def treeNodeCount : TreeNode → Nat
-  | .mk _ _ _ children => 1 + listNodeCount children
+  | .mk _ _ _ children _ => 1 + listNodeCount children
 where
   listNodeCount : List TreeNode → Nat
     | [] => 0
@@ -87,7 +88,7 @@ where
 
 theorem treeNodeCount_pos (node : TreeNode) : 1 ≤ treeNodeCount node := by
   cases node with
-  | mk kind name line children =>
+  | mk kind name line children _ =>
     simp [treeNodeCount]
 
 /-- Strip Lean's `_private.<Module>.0.` prefix from a declaration `Name` to recover the user name. -/
@@ -357,6 +358,49 @@ def skipLeadingForalls : Nat → Expr → Expr
   | 0, expression => expression
   | remaining + 1, .forallE _ _ body _ => skipLeadingForalls remaining body
   | _, expression => expression
+
+/-- Return `true` iff `expr` is a unary type constructor `Type u → Type v`. -/
+def isUnaryTypeConstructorType : Expr → Bool
+  | .forallE _ (.sort (.succ _)) (.sort (.succ _)) _ => true
+  | _ => false
+
+/-- Return `true` iff `expr` mentions bound variable `bvarIdx`. -/
+def exprMentionsBVar (bvarIdx : Nat) : Expr → Bool
+  | .bvar idx => idx == bvarIdx
+  | .app fn arg => exprMentionsBVar bvarIdx fn || exprMentionsBVar bvarIdx arg
+  | .forallE _ dom body _ => exprMentionsBVar bvarIdx dom || exprMentionsBVar (bvarIdx + 1) body
+  | .lam _ dom body _ => exprMentionsBVar bvarIdx dom || exprMentionsBVar (bvarIdx + 1) body
+  | .letE _ ty val body _ => exprMentionsBVar bvarIdx ty || exprMentionsBVar bvarIdx val || exprMentionsBVar (bvarIdx + 1) body
+  | .mdata _ inner => exprMentionsBVar bvarIdx inner
+  | .proj _ _ inner => exprMentionsBVar bvarIdx inner
+  | _ => false
+
+/-- Return `true` iff a `forallE` telescope contains a `Monad*`/`Functor`/`Applicative`/`Alternative`
+    typeclass constraint mentioning bound variable `depth`. -/
+def telescopeHasMonadConstraint (depth : Nat) : Expr → Bool
+  | .forallE _ binderType body _ =>
+    let isMonadClass :=
+      match binderType.getAppFn with
+      | .const fnName _ =>
+        let short := shortComponentName fnName
+        (short.startsWith "Monad" || short == "LawfulMonad" ||
+         short == "Functor" || short == "Applicative" || short == "Alternative") &&
+          exprMentionsBVar depth binderType
+      | _ => false
+    isMonadClass || telescopeHasMonadConstraint (depth + 1) body
+  | _ => false
+
+/-- Collect parameter names whose kernel type is `Type u → Type v` AND which have a monad/functor
+    typeclass constraint in the same `forallE` telescope (e.g. `{m : Type → Type} [Monad m]`). -/
+def collectMonadParameterNames : Expr → Std.HashSet String
+  | .forallE binderName binderType body _ =>
+    let rest := collectMonadParameterNames body
+    if isUserBinderName binderName && isUnaryTypeConstructorType binderType &&
+        telescopeHasMonadConstraint 0 body then
+      rest.insert binderName.toString
+    else
+      rest
+  | _ => {}
 
 /-- Walk leading `forallE` binders of a type `Expr`, returning `(parameters, returnType)`. -/
 def collectTypeParametersAndReturn : Expr → Array String → Array String × Expr
@@ -778,8 +822,9 @@ def buildValueBinderChildren (environment : Environment)
       accumulator
     else
       pushUnique accumulator variableName
+  let monadParameters := collectMonadParameterNames constantInfo.type
   let parameterNodes := visibleParameters.toList.map fun parameterName =>
-    TreeNode.mk .parameter parameterName line []
+    TreeNode.mk .parameter parameterName line [] (monadParameters.contains parameterName)
   let variableNodes := visibleVariables.toList.map fun variableName =>
     TreeNode.mk .variable variableName line []
   parameterNodes ++ variableNodes
@@ -803,9 +848,10 @@ def buildFieldBinderChildren (environment : Environment) (binderTokens : Std.Has
     let fieldType := skipLeadingForalls (numStructParams + 1) projInfo.type
     let (typeBinders, returnType) := collectTypeParametersAndReturn fieldType #[]
     let allBinders := collectLocalVariables returnType typeBinders
+    let monadFieldParameters := collectMonadParameterNames fieldType
     let visible := allBinders.filter fun name =>
       binderTokens.contains name && !parentParams.contains name
-    visible.toList.map fun name => TreeNode.mk .parameter name fieldLine []
+    visible.toList.map fun name => TreeNode.mk .parameter name fieldLine [] (monadFieldParameters.contains name)
 
 /-- Build child nodes (`Parameter`, `Constructor`, `Field`) for an inductive/structure/class declaration,
     sorting fields by source line and skipping parent type params on inductive constructors. -/
@@ -886,7 +932,7 @@ def deduplicateAnonymousEntries :
   | [], _, accumulator => accumulator.reverse
   | (lineNumber, displayName, node) :: tail, seenAnonymous, accumulator =>
     if displayName == "<anonymous>" then
-      let key := (lineNumber, match node with | .mk kind _ _ _ => nodeKindLabel kind)
+      let key := (lineNumber, match node with | .mk kind _ _ _ _ => nodeKindLabel kind)
       if seenAnonymous.contains key then
         deduplicateAnonymousEntries tail seenAnonymous accumulator
       else
@@ -948,6 +994,25 @@ def filePathToModuleName (rawPath : String) : Name :=
   let parts := (withoutExtension.splitOn "/").filter fun part => !part.isEmpty && part != "."
   parts.foldl Name.str Name.anonymous
 
+/-- Resolve a `.lean` file path to its compiled Lean module `Name` by stripping any Lake `srcDir`
+    prefix (`proofs/`, `tools/check-names/`, `src/`, etc.) whose `.olean` exists in `.lake/build/lib/lean/`. -/
+def resolveFilePathToModuleName (rawPath : String) : IO Name := do
+  let normalized := if rawPath.startsWith "./" then (rawPath.drop 2).toString else rawPath
+  let withoutExtension :=
+    if normalized.endsWith ".lean" then (normalized.dropEnd 5).toString else normalized
+  let parts := (withoutExtension.splitOn "/").filter fun part => !part.isEmpty && part != "."
+  let rec trySuffixes : List String → IO (Option Name)
+    | [] => return none
+    | segs@(_ :: tail) => do
+      let relOlean := ".lake/build/lib/lean/" ++ String.intercalate "/" segs ++ ".olean"
+      if ← (relOlean : System.FilePath).pathExists then
+        return some (segs.foldl Name.str Name.anonymous)
+      else
+        trySuffixes tail
+  match ← trySuffixes parts with
+  | some resolved => return resolved
+  | none => return filePathToModuleName rawPath
+
 /-- Discovered filesystem tree (folders and `.lean` files). -/
 inductive FileSystemEntry where
   | file (path : String) (moduleName : Name)
@@ -975,7 +1040,10 @@ def discoverFileSystem (rootPath : System.FilePath) (fuel : Nat := 32) : IO (Opt
       return if children.isEmpty then none else some (.folder rootPath.toString children)
     else
       let pathString := rootPath.toString
-      return if pathString.endsWith ".lean" then some (.file pathString (filePathToModuleName pathString)) else none
+      if pathString.endsWith ".lean" then
+        let moduleName ← resolveFilePathToModuleName pathString
+        return some (.file pathString moduleName)
+      else return none
 
 /-- Materialize a `FileSystemEntry` into a `TreeNode` using the loaded `Environment` and source files. -/
 def materializeTree (environment : Environment) (instanceNames : Std.HashSet Name) :
@@ -1005,7 +1073,7 @@ where
     | head :: tail => renderChild prefixText false head ++ renderChildren prefixText tail
 
   renderChild (prefixText : String) (isLast : Bool) : TreeNode → List String
-    | .mk kind name line children =>
+    | .mk kind name line children _ =>
       let connector := if isLast then "└── " else "├── "
       let nextPrefix := prefixText ++ (if isLast then "    " else "│   ")
       let lineSuffix := if line == 0 then "" else s!" (line {line})"
@@ -1013,7 +1081,7 @@ where
       header :: renderChildren nextPrefix children
 
   renderRoot : TreeNode → List String
-    | .mk kind name line children =>
+    | .mk kind name line children _ =>
       let lineSuffix := if line == 0 then "" else s!" (line {line})"
       let header := s!"[{nodeKindLabel kind}] {name}{lineSuffix}"
       header :: renderChildren "" children
@@ -1033,14 +1101,15 @@ def escapeJsonString (text : String) : String :=
 def renderTreeJson (node : TreeNode) (indent : Nat := 0) : String :=
   let padding := String.ofList (List.replicate indent ' ')
   match node with
-  | .mk kind name line children =>
+  | .mk kind name line children isMonadParam =>
     let escapedName := escapeJsonString name
     let kindText := nodeKindLabel kind
+    let monadField := if isMonadParam then ", \"isMonadParameter\": true" else ""
     if children.isEmpty then
-      s!"{padding}\{\"kind\": \"{kindText}\", \"name\": \"{escapedName}\", \"line\": {line}, \"children\": []}"
+      s!"{padding}\{\"kind\": \"{kindText}\", \"name\": \"{escapedName}\", \"line\": {line}{monadField}, \"children\": []}"
     else
       let renderedChildren := renderJsonList children (indent + 2)
-      s!"{padding}\{\"kind\": \"{kindText}\", \"name\": \"{escapedName}\", \"line\": {line}, \"children\": [\n{renderedChildren}\n{padding}]}"
+      s!"{padding}\{\"kind\": \"{kindText}\", \"name\": \"{escapedName}\", \"line\": {line}{monadField}, \"children\": [\n{renderedChildren}\n{padding}]}"
 where
   renderJsonList (children : List TreeNode) (indent : Nat) : String :=
     match children with
@@ -1055,19 +1124,21 @@ structure ParsedTarget where
   fileHint? : Option String
   symbol? : Option String
   localBinder? : Option String
-  lineHint? : Option Nat
+  lineHint : LocalLineFilter
   deriving Repr
 
-/-- Split optional trailing `@<line>` from `text`. -/
-def splitLineHint (text : String) : String × Option Nat :=
+/-- Split optional trailing `@<line>` or `@*` from `text`. -/
+def splitLineHint (text : String) : String × LocalLineFilter :=
   match (text.splitOn "@").reverse with
   | lineStr :: revRest =>
-    if revRest.isEmpty then (text, none)
+    if revRest.isEmpty then (text, .unique)
+    else if lineStr == "*" then
+      (String.intercalate "@" revRest.reverse, .all)
     else
       match lineStr.toNat? with
-      | some lineNum => (String.intercalate "@" revRest.reverse, some lineNum)
-      | none => (text, none)
-  | [] => (text, none)
+      | some lineNum => (String.intercalate "@" revRest.reverse, .atLine lineNum)
+      | none => (text, .unique)
+  | [] => (text, .unique)
 
 /-- Split optional `#<local>` binder suffix from `text`. -/
 def splitLocalBinder (text : String) : String × Option String :=
@@ -1079,30 +1150,30 @@ def splitLocalBinder (text : String) : String × Option String :=
 
 /-- Parse a unified `<target>` string into `ParsedTarget`. -/
 def parseTarget (raw : String) : ParsedTarget :=
-  let (withoutLine, lineHint?) := splitLineHint raw
+  let (withoutLine, lineHint) := splitLineHint raw
   let (beforeHash, localBinder?) := splitLocalBinder withoutLine
   match beforeHash.splitOn ":" with
   | [filePart, symPart] =>
     if !filePart.isEmpty && !symPart.isEmpty then
-      { raw, fileHint? := some filePart, symbol? := some symPart, localBinder?, lineHint? }
+      { raw, fileHint? := some filePart, symbol? := some symPart, localBinder?, lineHint }
     else
-      { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint? }
+      { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint }
   | _ =>
     if beforeHash.endsWith ".lean" || beforeHash.endsWith "/" || beforeHash.contains '/' then
       let cleaned :=
         if beforeHash.length > 1 && beforeHash.endsWith "/" then
           String.ofList (beforeHash.toList.take (beforeHash.length - 1))
         else beforeHash
-      { raw, fileHint? := some cleaned, symbol? := none, localBinder?, lineHint? }
+      { raw, fileHint? := some cleaned, symbol? := none, localBinder?, lineHint }
     else
-      { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint? }
+      { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint }
 
 /-- Selector matching: filter `node` to the subtree(s) addressed by `selector`. -/
 def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
   let rawParts := (selector.splitOn ".").filter (!·.isEmpty)
   let rec matchNode (activeParts : List String) (node : TreeNode) : List TreeNode :=
     match node with
-    | .mk kind name line children =>
+    | .mk kind name line children _ =>
       match kind with
       | .folder =>
         if name == selector then [node]
@@ -1113,7 +1184,7 @@ def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
         else
           let nsPrefixes := children.filterMap fun child =>
             match child with
-            | .mk .namespaceDecl nsName _ _ => some ((nsName.splitOn ".").filter (!·.isEmpty))
+            | .mk .namespaceDecl nsName _ _ _ => some ((nsName.splitOn ".").filter (!·.isEmpty))
             | _ => none
           let strippedMod := if modParts.isPrefixOf activeParts then activeParts.drop modParts.length else activeParts
           let stripped :=
@@ -1140,9 +1211,128 @@ def selectTreeNodes (selector : String) (root : TreeNode) : List TreeNode :=
 /-- Resolved semantic target for `refs` and `rename`. -/
 inductive ResolvedTarget where
   | globalDecl (sourcePath : String) (targetModule : String) (targetConst : String) (oldShort : String)
+  | syntaxCategory (sourcePath : String) (targetModule : String) (oldCategory : String)
   | localBinder (filePath : String) (moduleName : Name) (declStartLine declEndLine : Nat)
-      (oldLocal : String) (lineFilter? : Option Nat)
+      (oldLocal : String) (lineFilter : LocalLineFilter)
+      (parentConst? : Option (String × String) := none)
   | fileModule (oldFilePath : String) (oldModuleName : Name)
+
+/-- Find all workspace modules declaring `declare_syntax_cat <categoryName>` outside comments/strings. -/
+def findSyntaxCategoryInWorkspace (ileans : Array LoadedModuleIlean) (fileHint? : Option String)
+    (categoryName : String) : IO (Array (String × String × Nat)) := do
+  let mut hits : Array (String × String × Nat) := #[]
+  for entry in ileans do
+    let fileOk := match fileHint? with | none => true | some f => entry.sourcePath == f
+    if fileOk then
+      let source ← IO.FS.readFile entry.sourcePath
+      let cleaned := stripLeanCommentsAndStrings source
+      let mut lineNumber := 1
+      for line in cleaned.splitOn "\n" do
+        let tokens := tokenizeSimpleCode line
+        if tokens.take 2 == ["declare_syntax_cat", categoryName] then
+          hits := hits.push (entry.sourcePath, entry.ilean.module.toString, lineNumber)
+        lineNumber := lineNumber + 1
+  return hits
+
+/-- Collect comment/string-safe `ByteEdit`s for renaming a `declare_syntax_cat` identifier across
+    `declare_syntax_cat`, `syntax` rules, `` `(<cat>| ...) ``, antiquotations `$x:<cat>`, and `` `<cat> ``. -/
+def collectSyntaxCategoryEditsInSource (source oldCat newCat : String) : Array ByteEdit :=
+  let bytes := source.toUTF8
+  let isIdentByte (b : UInt8) : Bool :=
+    let c := Char.ofNat b.toNat
+    c.isAlphanum || c == '_' || c == '\'' || c == '?' || c == '!'
+  let rec endOfIdent (bytes : ByteArray) (k : Nat) : Nat :=
+    if hk : k < bytes.size then
+      if isIdentByte (bytes[k]'hk) then endOfIdent bytes (k + 1) else k
+    else k
+  termination_by bytes.size - k
+  let rec scan (bytes : ByteArray) (pos : Nat) (blockDepth : Nat) (inLine inString inSyntaxDecl : Bool)
+      (lineStart : Nat) (acc : Array ByteEdit) : Array ByteEdit :=
+    if h : pos < bytes.size then
+      let b := bytes[pos]'h
+      if inLine then
+        if b == '\n'.toNat.toUInt8 then scan bytes (pos + 1) 0 false false inSyntaxDecl (pos + 1) acc
+        else scan bytes (pos + 1) 0 true false inSyntaxDecl lineStart acc
+      else if blockDepth > 0 then
+        if hNext : pos + 1 < bytes.size then
+          let bNext := bytes[pos + 1]'hNext
+          if b == '/'.toNat.toUInt8 && bNext == '-'.toNat.toUInt8 then
+            scan bytes (pos + 2) (blockDepth + 1) false false inSyntaxDecl lineStart acc
+          else if b == '-'.toNat.toUInt8 && bNext == '/'.toNat.toUInt8 then
+            scan bytes (pos + 2) (blockDepth - 1) false false inSyntaxDecl lineStart acc
+          else if b == '\n'.toNat.toUInt8 then
+            scan bytes (pos + 1) blockDepth false false inSyntaxDecl (pos + 1) acc
+          else scan bytes (pos + 1) blockDepth false false inSyntaxDecl lineStart acc
+        else if b == '\n'.toNat.toUInt8 then
+          scan bytes (pos + 1) blockDepth false false inSyntaxDecl (pos + 1) acc
+        else scan bytes (pos + 1) blockDepth false false inSyntaxDecl lineStart acc
+      else if inString then
+        if b == '\\'.toNat.toUInt8 && pos + 1 < bytes.size then scan bytes (pos + 2) 0 false true inSyntaxDecl lineStart acc
+        else if b == '"'.toNat.toUInt8 then scan bytes (pos + 1) 0 false false inSyntaxDecl lineStart acc
+        else if b == '\n'.toNat.toUInt8 then scan bytes (pos + 1) 0 false true inSyntaxDecl (pos + 1) acc
+        else scan bytes (pos + 1) 0 false true inSyntaxDecl lineStart acc
+      else if b == '"'.toNat.toUInt8 then
+        scan bytes (pos + 1) 0 false true inSyntaxDecl lineStart acc
+      else if b == '\n'.toNat.toUInt8 then
+        let nextLineStart := pos + 1
+        let nextInSyntax :=
+          if hN : nextLineStart < bytes.size then
+            let nb := bytes[nextLineStart]'hN
+            if nb == ' '.toNat.toUInt8 || nb == '\t'.toNat.toUInt8 then inSyntaxDecl
+            else false
+          else false
+        scan bytes nextLineStart 0 false false nextInSyntax nextLineStart acc
+      else if isIdentByte b then
+        let rawStop := endOfIdent bytes (pos + 1)
+        let stop := max rawStop (pos + 1)
+        let word := String.Pos.Raw.extract source ⟨pos⟩ ⟨stop⟩
+        let linePrefix := (String.Pos.Raw.extract source ⟨lineStart⟩ ⟨pos⟩).trimAsciiStart.toString
+        let startsSyntax :=
+          (pos == lineStart && (word == "syntax" || word == "declare_syntax_cat")) ||
+          linePrefix.startsWith "declare_syntax_cat" ||
+          linePrefix.startsWith "syntax" ||
+          linePrefix.startsWith "local syntax" ||
+          linePrefix.startsWith "scoped syntax"
+        let activeSyntaxDecl := inSyntaxDecl || startsSyntax
+        let nextAcc :=
+          if word == oldCat then
+            let prevByte? : Option UInt8 := if hPrev : pos > 0 then some (bytes[pos - 1]'(by omega)) else none
+            let prev2Byte? : Option UInt8 := if hPrev2 : pos > 1 then some (bytes[pos - 2]'(by omega)) else none
+            let nextByte? : Option UInt8 := if hStop : stop < bytes.size then some (bytes[stop]'hStop) else none
+            let inSyntaxContext :=
+              activeSyntaxDecl ||
+              prevByte? == some ':'.toNat.toUInt8 ||
+              prevByte? == some '`'.toNat.toUInt8 ||
+              (prev2Byte? == some '`'.toNat.toUInt8 && prevByte? == some '('.toNat.toUInt8 && nextByte? == some '|'.toNat.toUInt8)
+            if inSyntaxContext then
+              acc.push { startByte := pos, endByte := stop, replacement := newCat }
+            else acc
+          else acc
+        scan bytes stop 0 false false activeSyntaxDecl lineStart nextAcc
+      else if hNext : pos + 1 < bytes.size then
+        let bNext := bytes[pos + 1]'hNext
+        if b == '-'.toNat.toUInt8 && bNext == '-'.toNat.toUInt8 then
+          scan bytes (pos + 2) 0 true false inSyntaxDecl lineStart acc
+        else if b == '/'.toNat.toUInt8 && bNext == '-'.toNat.toUInt8 then
+          scan bytes (pos + 2) 1 false false inSyntaxDecl lineStart acc
+        else
+          scan bytes (pos + 1) 0 false false inSyntaxDecl lineStart acc
+      else
+        scan bytes (pos + 1) 0 false false inSyntaxDecl lineStart acc
+    else acc
+  termination_by bytes.size - pos
+  scan bytes 0 0 false false false 0 #[]
+
+/-- Collect cross-file `FileRenamePlan`s for renaming a `declare_syntax_cat` identifier. -/
+def collectSyntaxCategoryRenamePlans (ileans : Array LoadedModuleIlean) (oldCat newCat : String) :
+    IO (Array FileRenamePlan) := do
+  let mut plans : Array FileRenamePlan := #[]
+  for entry in ileans do
+    let source ← IO.FS.readFile entry.sourcePath
+    let edits := collectSyntaxCategoryEditsInSource source oldCat newCat
+    if !edits.isEmpty then
+      plans := plans.push { filePath := entry.sourcePath, edits }
+  return plans
 
 /-- Strip `_private.<Mod>.0.` prefix from a raw `.ilean` constant name string. -/
 def stripIleanPrivatePrefix (modName constName : String) : String :=
@@ -1201,22 +1391,44 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
   match target.fileHint?, target.symbol?, target.localBinder? with
   | some filePath, none, none =>
     if filePath.endsWith ".lean" then
-      return .ok (.fileModule filePath (filePathToModuleName filePath))
+      return .ok (.fileModule filePath (← resolveFilePathToModuleName filePath))
     else
       return .error s!"Target `{target.raw}` is a directory; specify a `.lean` file or symbol."
+  | some filePath, none, some localName =>
+    match target.lineHint with
+    | .atLine ln =>
+      return .ok (.localBinder filePath (← resolveFilePathToModuleName filePath) ln ln localName (.atLine ln))
+    | _ =>
+      return .error s!"File-scoped local target `{target.raw}` requires `@<line>` (e.g. `{filePath}#{localName}@42`)."
   | fileHint?, some parentSym, some localName =>
     let parentHits := findGlobalCandidatesInIleans ileans fileHint? parentSym
     if hP : parentHits.size = 1 then
-      let (src, _, parentFull, _, _) := parentHits[0]'(by omega)
+      let (src, modStr, parentFull, _, defLine) := parentHits[0]'(by omega)
       let declEntry? := ileans.find? fun e => e.sourcePath == src
       let (sLine, eLine) :=
         match declEntry? with
         | some e =>
-          match e.ilean.decls.get? parentFull with
+          let dr? := e.ilean.decls.get? parentFull <|>
+            e.ilean.decls.get? s!"_private.{modStr}.0.{parentFull}"
+          match dr? with
           | some dr => (dr.range.start.line + 1, dr.range.end.line + 1)
-          | none => (1, 100000)
-        | none => (1, 100000)
-      return .ok (.localBinder src (filePathToModuleName src) sLine eLine localName target.lineHint?)
+          | none =>
+            -- Fallback when `ilean.decls` omits a declaration (e.g. `@[expose]` in `module` files):
+            -- bound the declaration from `defLine` to the line before the next declaration in `e`.
+            let nextFromRefs := e.ilean.references.foldl (init := 100000) fun best ident refInfo =>
+              match ident, refInfo.definition? with
+              | .const m _, some defLoc =>
+                if m == modStr then
+                  let ln := defLoc.startPosLine + 1
+                  if ln > defLine && ln - 1 < best then ln - 1 else best
+                else best
+              | _, _ => best
+            let nextFromDecls := e.ilean.decls.foldl (init := nextFromRefs) fun best _ dr =>
+              let ln := dr.range.start.line + 1
+              if ln > defLine && ln - 1 < best then ln - 1 else best
+            (defLine, nextFromDecls)
+        | none => (defLine, 100000)
+      return .ok (.localBinder src modStr.toName sLine eLine localName target.lineHint (some (modStr, parentFull)))
     else if parentHits.size > 1 then
       let listing := String.intercalate "\n  " (parentHits.toList.map fun (src, _, full, _, ln) =>
         s!"{full} ({src}:{ln}) -> use `{src}:{full}#{localName}`")
@@ -1233,7 +1445,16 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
         s!"{full} ({src}:{ln}) -> use `{src}:{full}`")
       return .error s!"Ambiguous target `{target.raw}`; matches:\n  {listing}"
     else
-      return .error s!"Could not resolve global target `{target.raw}` (for local parameters/variables, use `<decl>#<local>`)."
+      let catHits ← findSyntaxCategoryInWorkspace ileans fileHint? symbol
+      if hC : catHits.size = 1 then
+        let (src, modStr, _) := catHits[0]'(by omega)
+        return .ok (.syntaxCategory src modStr symbol)
+      else if catHits.size > 1 then
+        let listing := String.intercalate "\n  " (catHits.toList.map fun (src, _, ln) =>
+          s!"{symbol} ({src}:{ln}) -> use `{src}:{symbol}`")
+        return .error s!"Ambiguous syntax category `{target.raw}`; matches:\n  {listing}"
+      else
+        return .error s!"Could not resolve global target `{target.raw}` (for local parameters/variables, use `<decl>#<local>`)."
   | _, _, _ => return .error s!"Invalid target `{target.raw}`."
 
 /-- Parsed CLI command for `name-tree`. -/
@@ -1244,6 +1465,7 @@ inductive CommandLineCommand where
       (excludes : List String) (allowStale : Bool)
   | renameBatchCmd (batchSource : String) (dryRun : Bool)
       (excludes : List String) (allowStale : Bool)
+  | undoCmd
 
 /-- Parse `list` arguments (`[--json] <target>` or legacy `[--json] <path> <selector>`). -/
 def parseListArguments (arguments : List String) : Except String CommandLineCommand :=
@@ -1302,6 +1524,8 @@ def parseArguments : List String → Except String CommandLineCommand
   | "list" :: rest => parseListArguments rest
   | "refs" :: rest => parseRefsArguments rest
   | "rename" :: rest => parseRenameArguments rest
+  | ["undo"] => .ok .undoCmd
+  | "undo" :: _ => .error "Expected: name-tree undo"
   | other => parseListArguments other
 
 /-- Ensure `.ilean` freshness unless `allowStale` is set (returns exit code `3` if stale). -/
@@ -1370,6 +1594,11 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
     for plan in plans do
       IO.println s!"{plan.filePath}: {plan.edits.size} import(s)"
     return 0
+  | .ok (.syntaxCategory _ _ oldCat) =>
+    let plans ← collectSyntaxCategoryRenamePlans ws.modules oldCat oldCat
+    for plan in plans do
+      IO.println s!"{plan.filePath}: {plan.edits.size} syntax-category site(s)"
+    return 0
   | .ok (.globalDecl _ modStr fullConst _) =>
     let sites ← collectGlobalReferenceSites ws.modules modStr fullConst
     for site in sites do
@@ -1379,8 +1608,8 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
       else
         IO.println s!"[{tag}] {site.filePath}:{site.line}:{site.column}: `{site.text}`"
     return 0
-  | .ok (.localBinder filePath modName sLine eLine oldLocal lineFilter?) =>
-    match ← collectLocalReferenceSites filePath modName sLine eLine oldLocal lineFilter? with
+  | .ok (.localBinder filePath modName sLine eLine oldLocal lineFilter _) =>
+    match ← collectLocalReferenceSites filePath modName sLine eLine oldLocal lineFilter with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok sites =>
       for site in sites do
@@ -1391,28 +1620,51 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
           IO.println s!"[{tag}] {site.filePath}:{site.line}:{site.column}: `{site.text}`"
       return 0
 
+/-- Per-process cache of imported `Environment`s keyed by module name string, so `--batch`
+    global renames touching many declarations in the same module import it only once. -/
+initialize modEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
+
 /-- Collect rename plans + optional file rename `(oldPath, newPath)` for a pre-resolved target. -/
 def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
     (vacatedGlobals : Std.HashSet String) (vacatedLocalsMap : Std.HashMap String (Std.HashSet String))
     (vacatedFiles : Std.HashSet String) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
   match resolved with
+  | .syntaxCategory _ _ oldCat =>
+    let existingCats ← findSyntaxCategoryInWorkspace ws.modules none newName
+    if newName != oldCat && !existingCats.isEmpty && !vacatedGlobals.contains s!"syntax_cat:{newName}" then
+      return .error s!"Collision: syntax category `{newName}` already exists."
+    let plans ← collectSyntaxCategoryRenamePlans ws.modules oldCat newName
+    if plans.isEmpty then
+      return .error s!"No syntax category references found for `{oldCat}`."
+    return .ok (plans, none)
   | .globalDecl _ modStr fullConst oldShort =>
     if let some errMsg := findGlobalNameCollision? ws.modules modStr fullConst newName vacatedGlobals then
       return .error errMsg
-    let searchPaths ← discoverLeanSearchPaths
-    initSearchPath (← findSysroot) searchPaths
-    let env ← importModules #[{ module := modStr.toName, importAll := true }] {} (loadExts := false) (level := .private)
+    let cachedEnvs ← modEnvCache.get
+    let env ← match cachedEnvs[modStr]? with
+      | some e => pure e
+      | none =>
+        let searchPaths ← discoverLeanSearchPaths
+        initSearchPath (← findSysroot) searchPaths
+        let loaded ← importModules #[{ module := modStr.toName, importAll := true }] {} (loadExts := false) (level := .private)
+        modEnvCache.modify fun m => m.insert modStr loaded
+        pure loaded
     let plans ← collectGlobalRenamePlans env ws.modules modStr fullConst oldShort newName
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
     return .ok (plans, none)
-  | .localBinder filePath modName sLine eLine oldLocal lineFilter? =>
+  | .localBinder filePath modName sLine eLine oldLocal lineFilter parentConst? =>
     let scopeKey := s!"{filePath}:{sLine}:{eLine}"
     let vacatedLocals := vacatedLocalsMap.getD scopeKey {}
-    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter? vacatedLocals with
+    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter vacatedLocals with
     | .error msg => return .error msg
-    | .ok plan => return .ok (#[plan], none)
+    | .ok plan =>
+      let namedArgPlans ←
+        match parentConst? with
+        | some (pMod, pConst) => collectNamedArgCallPlans ws.modules pMod pConst oldLocal newName
+        | none => pure #[]
+      return .ok (#[plan] ++ namedArgPlans, none)
   | .fileModule oldFilePath oldModName =>
     let newModName := String.intercalate "." ((oldModName.components.map Name.toString).dropLast ++ [newName])
     let newFilePath := String.intercalate "/" ((oldFilePath.splitOn "/").dropLast ++ [newName ++ ".lean"])
@@ -1439,6 +1691,67 @@ def parseBatchRenameLines (text : String) : Except String (Array (String × Stri
         | [target, newName] => return pairs.push (target, newName)
         | _ => .error s!"Invalid batch entry (expected `<target> <new_name>`): `{entry}`"
 
+/-- Directory storing the transactional pre-rename snapshot (`.lean` + `.ilean`) for `name-tree undo`. -/
+def undoSnapshotDir : String := ".lake/name-tree-undo"
+
+/-- Save pre-rename copies of every touched `.lean` file and its `.ilean` (if present) so
+    `name-tree undo` can restore both even after a failed `lake build` deletes `.ilean` files. -/
+def saveUndoSnapshot (ws : WorkspaceIleans) (plans : Array FileRenamePlan)
+    (fileRenames : Array (String × String)) : IO Unit := do
+  let dirPath : System.FilePath := undoSnapshotDir
+  if ← dirPath.pathExists then
+    IO.FS.removeDirAll dirPath
+  IO.FS.createDirAll dirPath
+  let merged := mergeFileRenamePlans plans
+  let mut touchedFiles : Std.HashSet String := {}
+  for p in merged do touchedFiles := touchedFiles.insert p.filePath
+  for (oldP, _) in fileRenames do touchedFiles := touchedFiles.insert oldP
+  let mut manifestLines : Array String := #[]
+  let mut counter : Nat := 0
+  for srcPath in touchedFiles.toList do
+    if ← (srcPath : System.FilePath).pathExists then
+      let backupName := s!"file_{counter}.bak"
+      let content ← IO.FS.readBinFile srcPath
+      IO.FS.writeBinFile s!"{undoSnapshotDir}/{backupName}" content
+      manifestLines := manifestLines.push s!"FILE\t{srcPath}\t{backupName}"
+      counter := counter + 1
+      if let some entry := ws.modules.find? (fun e => e.sourcePath == srcPath) then
+        if ← (entry.ileanPath : System.FilePath).pathExists then
+          let ileanBackup := s!"ilean_{counter}.bak"
+          let ileanBytes ← IO.FS.readBinFile entry.ileanPath
+          IO.FS.writeBinFile s!"{undoSnapshotDir}/{ileanBackup}" ileanBytes
+          manifestLines := manifestLines.push s!"FILE\t{entry.ileanPath}\t{ileanBackup}"
+          counter := counter + 1
+  for (oldP, newP) in fileRenames do
+    manifestLines := manifestLines.push s!"MOVE\t{oldP}\t{newP}"
+  IO.FS.writeFile s!"{undoSnapshotDir}/manifest.tsv" (String.intercalate "\n" manifestLines.toList)
+
+/-- Execute `name-tree undo`, restoring all `.lean` and `.ilean` files from the last rename snapshot. -/
+def executeUndoCommand : IO UInt32 := do
+  let manifestPath := s!"{undoSnapshotDir}/manifest.tsv"
+  if !(← (manifestPath : System.FilePath).pathExists) then
+    IO.eprintln "[name-tree] Error: No undo snapshot found in `.lake/name-tree-undo/`."
+    return 1
+  let text ← IO.FS.readFile manifestPath
+  let mut restored : Nat := 0
+  for rawLine in text.splitOn "\n" do
+    match rawLine.splitOn "\t" with
+    | ["MOVE", oldP, newP] =>
+      if ← (newP : System.FilePath).pathExists then
+        IO.FS.rename newP oldP
+    | ["FILE", origPath, backupName] =>
+      let backupPath := s!"{undoSnapshotDir}/{backupName}"
+      if ← (backupPath : System.FilePath).pathExists then
+        if let some parent := (origPath : System.FilePath).parent then
+          IO.FS.createDirAll parent
+        let bytes ← IO.FS.readBinFile backupPath
+        IO.FS.writeBinFile origPath bytes
+        restored := restored + 1
+    | _ => pure ()
+  IO.FS.removeDirAll undoSnapshotDir
+  IO.println s!"[name-tree] Restored {restored} file(s) from undo snapshot."
+  return 0
+
 /-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass,
     checking intra-batch and cross-module workspace collisions before planning or writing edits. -/
 def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
@@ -1450,7 +1763,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   let mut vacatedLocalsMap : Std.HashMap String (Std.HashSet String) := {}
   let mut vacatedFiles : Std.HashSet String := {}
   let mut claimedGlobals : Std.HashMap String String := {}
-  let mut claimedLocals : Std.HashMap String String := {}
+  let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
   let mut claimedFiles : Std.HashMap String String := {}
   for (rawTarget, newName) in pairs do
     if !isValidLeanIdentifier newName then
@@ -1460,6 +1773,13 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok resolved =>
       match resolved with
+      | .syntaxCategory _ _ oldCat =>
+        if let some prevTarget := claimedGlobals[s!"syntax_cat:{newName}"]? then
+          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to syntax category `{newName}`."
+          return 1
+        claimedGlobals := claimedGlobals.insert s!"syntax_cat:{newName}" rawTarget
+        if newName != oldCat then
+          vacatedGlobals := vacatedGlobals.insert s!"syntax_cat:{oldCat}"
       | .globalDecl _ modStr fullConst _ =>
         let newFull := renamedFullConstName fullConst newName
         if let some prevTarget := claimedGlobals[newFull]? then
@@ -1468,13 +1788,19 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         claimedGlobals := claimedGlobals.insert newFull rawTarget
         if newFull != fullConst then
           vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
-      | .localBinder filePath _ sLine eLine oldLocal _ =>
+      | .localBinder filePath _ sLine eLine oldLocal lineFilter _ =>
         let scopeKey := s!"{filePath}:{sLine}:{eLine}"
         let claimKey := s!"{scopeKey}:{newName}"
-        if let some prevTarget := claimedLocals[claimKey]? then
-          IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to local `{newName}`."
-          return 1
-        claimedLocals := claimedLocals.insert claimKey rawTarget
+        if let some (prevTarget, prevOldLocal, prevLineFilter) := claimedLocals[claimKey]? then
+          let sameShadowedGroup :=
+            prevOldLocal == oldLocal &&
+            (match prevLineFilter, lineFilter with
+             | .atLine l1, .atLine l2 => l1 != l2
+             | _, _ => false)
+          if !sameShadowedGroup then
+            IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to local `{newName}`."
+            return 1
+        claimedLocals := claimedLocals.insert claimKey (rawTarget, oldLocal, lineFilter)
         if newName != oldLocal then
           let existing := vacatedLocalsMap.getD scopeKey {}
           vacatedLocalsMap := vacatedLocalsMap.insert scopeKey (existing.insert oldLocal)
@@ -1502,6 +1828,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     IO.println s!"[dry-run] Would update {report.editsApplied} site(s) across {report.filesTouched} file(s)."
     return 0
   else
+    saveUndoSnapshot ws allPlans fileRenames
     match ← applyRenamePlans allPlans with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok report =>
@@ -1523,7 +1850,9 @@ def main (arguments : List String) : IO UInt32 := do
     IO.eprintln "  name-tree refs [--json] [--exclude <dir>...] [--allow-stale] <target>"
     IO.eprintln "  name-tree rename [--dry-run] [--exclude <dir>...] [--allow-stale] <target> <new_name>"
     IO.eprintln "  name-tree rename [--dry-run] [--exclude <dir>...] [--allow-stale] --batch <file|->"
+    IO.eprintln "  name-tree undo"
     return 2
+  | .ok .undoCmd => executeUndoCommand
   | .ok (.listCmd target jsonOutput) => executeListCommand target jsonOutput
   | .ok (.refsCmd target jsonOutput excludes allowStale) =>
     executeRefsCommand target jsonOutput excludes allowStale

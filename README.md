@@ -11,9 +11,9 @@ Compiler-graph symbol & binder tree extractor and semantic, comment-preserving r
 Add `lean4-name-tree` to your `lakefile.lean`:
 
 ```lean
-require «name-tree» from git "https://github.com/<you>/lean4-name-tree" @ "main"
+require "name-tree" from git "https://github.com/heydtn/lean4-name-tree" @ "main"
 -- or for a local sibling checkout:
-require «name-tree» from "../lean4-name-tree"
+require "name-tree" from "../lean4-name-tree"
 ```
 
 ---

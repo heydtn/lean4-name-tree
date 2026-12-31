@@ -76,13 +76,12 @@ def isValidLeanIdentifier (candidate : String) : Bool :=
         (0x0370 ≤ code && code ≤ 0x03FF) || (0x2070 ≤ code && code ≤ 0x209F) ||
         (0x00B2 ≤ code && code ≤ 0x00B9)
     let reserved :=
-      candidate == "_" || candidate == "def" || candidate == "theorem" || candidate == "structure" ||
-      candidate == "class" || candidate == "inductive" || candidate == "abbrev" ||
-      candidate == "instance" || candidate == "namespace" || candidate == "end" ||
-      candidate == "where" || candidate == "with" || candidate == "match" || candidate == "let" ||
-      candidate == "fun" || candidate == "if" || candidate == "then" || candidate == "else" ||
-      candidate == "by" || candidate == "do" || candidate == "return" || candidate == "import" ||
-      candidate == "module" || candidate == "public" || candidate == "private"
+      match candidate with
+      | "_" | "def" | "theorem" | "structure" | "class" | "inductive" | "abbrev"
+      | "instance" | "namespace" | "end" | "variable" | "section" | "universe"
+      | "where" | "with" | "match" | "let" | "fun" | "if" | "then" | "else"
+      | "by" | "do" | "return" | "import" | "module" | "public" | "private" => true
+      | _ => false
     !reserved && (first.isAlpha || first == '_' || (0x0370 ≤ first.val && first.val ≤ 0x03FF)) &&
       rest.all isIdentChar
 
@@ -448,6 +447,91 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
               else none
             | .fvar _ _ => none
 
+/-- Collect comment/string-safe `ByteEdit`s for `(kind := <ident>)` in `macro_rules` / `elab_rules`
+    matching `targetConst` or `oldShort`. -/
+def collectKindAttrEditsInSource (source targetConst oldShort newShort : String) : Array ByteEdit :=
+  let bytes := source.toUTF8
+  let isIdentByte (b : UInt8) : Bool :=
+    let c := Char.ofNat b.toNat
+    c.isAlphanum || c == '_' || c == '\'' || c == '?' || c == '!' || c == '.' || b >= 128
+  let isSpaceByte (b : UInt8) : Bool :=
+    match Char.ofNat b.toNat with
+    | ' ' | '\t' | '\n' | '\r' => true
+    | _ => false
+  let rec skipWs (bytes : ByteArray) (k : Nat) : Nat :=
+    if hk : k < bytes.size then
+      if isSpaceByte (bytes[k]'hk) then skipWs bytes (k + 1) else k
+    else k
+  termination_by bytes.size - k
+  let rec endIdent (bytes : ByteArray) (k : Nat) : Nat :=
+    if hk : k < bytes.size then
+      if isIdentByte (bytes[k]'hk) then endIdent bytes (k + 1) else k
+    else k
+  termination_by bytes.size - k
+  let rec scan (bytes : ByteArray) (pos blockDepth : Nat) (inLine inString : Bool)
+      (acc : Array ByteEdit) : Array ByteEdit :=
+    if h : pos < bytes.size then
+      let b := bytes[pos]'h
+      if inLine then
+        if b == '\n'.toNat.toUInt8 then scan bytes (pos + 1) 0 false false acc
+        else scan bytes (pos + 1) 0 true false acc
+      else if blockDepth > 0 then
+        if hN : pos + 1 < bytes.size then
+          let bn := bytes[pos + 1]'hN
+          if b == '/'.toNat.toUInt8 && bn == '-'.toNat.toUInt8 then
+            scan bytes (pos + 2) (blockDepth + 1) false false acc
+          else if b == '-'.toNat.toUInt8 && bn == '/'.toNat.toUInt8 then
+            scan bytes (pos + 2) (blockDepth - 1) false false acc
+          else scan bytes (pos + 1) blockDepth false false acc
+        else scan bytes (pos + 1) blockDepth false false acc
+      else if inString then
+        if b == '\\'.toNat.toUInt8 && pos + 1 < bytes.size then scan bytes (pos + 2) 0 false true acc
+        else if b == '"'.toNat.toUInt8 then scan bytes (pos + 1) 0 false false acc
+        else scan bytes (pos + 1) 0 false true acc
+      else if b == '"'.toNat.toUInt8 then
+        scan bytes (pos + 1) 0 false true acc
+      else if b == '('.toNat.toUInt8 then
+        let kStart := skipWs bytes (pos + 1)
+        let kEnd := endIdent bytes kStart
+        let nextAcc :=
+          if kStart < kEnd && String.Pos.Raw.extract source ⟨kStart⟩ ⟨kEnd⟩ == "kind" then
+            let afterKind := skipWs bytes kEnd
+            if hColon : afterKind + 1 < bytes.size then
+              if bytes[afterKind]'(by omega) == ':'.toNat.toUInt8 &&
+                  bytes[afterKind + 1]'hColon == '='.toNat.toUInt8 then
+                let idStart := skipWs bytes (afterKind + 2)
+                let idEnd := endIdent bytes idStart
+                let afterId := skipWs bytes idEnd
+                let closedOk :=
+                  if hClose : afterId < bytes.size then bytes[afterId]'hClose == ')'.toNat.toUInt8
+                  else false
+                if closedOk && idStart < idEnd then
+                  let slice := String.Pos.Raw.extract source ⟨idStart⟩ ⟨idEnd⟩
+                  if matchesNamespaceTarget slice targetConst oldShort then
+                    match replaceLastIdentifierComponent slice oldShort newShort with
+                    | some replacement =>
+                      if replacement != slice then
+                        acc.push { startByte := idStart, endByte := idEnd, replacement }
+                      else acc
+                    | none => acc
+                  else acc
+                else acc
+              else acc
+            else acc
+          else acc
+        scan bytes (pos + 1) 0 false false nextAcc
+      else if hN : pos + 1 < bytes.size then
+        let bn := bytes[pos + 1]'hN
+        if b == '-'.toNat.toUInt8 && bn == '-'.toNat.toUInt8 then
+          scan bytes (pos + 2) 0 true false acc
+        else if b == '/'.toNat.toUInt8 && bn == '-'.toNat.toUInt8 then
+          scan bytes (pos + 2) 1 false false acc
+        else scan bytes (pos + 1) 0 false false acc
+      else scan bytes (pos + 1) 0 false false acc
+    else acc
+  termination_by bytes.size - pos
+  scan bytes 0 0 false false #[]
+
 /-- Collect all cross-file `FileRenamePlan`s for renaming global constant `targetModule`/`targetConst`. -/
 def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedModuleIlean)
     (targetModule targetConst oldShort newShort : String) : IO (Array FileRenamePlan) := do
@@ -467,7 +551,8 @@ def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedM
       | .fvar _ _ => pure ()
     let source ← IO.FS.readFile entry.sourcePath
     let hasQuotCandidate := source.contains '`' && (source.splitOn targetConst).length > 1
-    if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate then
+    let hasKindCandidate := (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
+    if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate || hasKindCandidate then
       let fileMap := FileMap.ofString source
       let directEdits := collectEditsFromLocations source fileMap directLocs oldShort newShort false
       let childEdits := collectEditsFromLocations source fileMap childLocs oldShort newShort true
@@ -477,7 +562,10 @@ def collectGlobalRenamePlans (environment : Environment) (ileans : Array LoadedM
       let quotEdits ←
         if !hasQuotCandidate then pure #[]
         else collectSyntaxQuotationEdits environment source entry.sourcePath targetConst oldShort newShort
-      let allEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits
+      let kindEdits :=
+        if !hasKindCandidate then #[]
+        else collectKindAttrEditsInSource source targetConst oldShort newShort
+      let allEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits ++ kindEdits
       if !allEdits.isEmpty then
         plans := plans.push { filePath := entry.sourcePath, edits := allEdits }
   return plans
@@ -490,30 +578,67 @@ structure LocalFVarGroup where
   defEnd : Nat
   usages : Array (Nat × Nat)
 
-/-- Parse TSV lines emitted by `queryLocalFVarsViaLean` into `Array LocalFVarGroup`. -/
-def parseLocalFVarOutput (output : String) : Array LocalFVarGroup :=
-  (output.splitOn "\n").foldl (init := #[]) fun groups rawLine =>
-    match rawLine.splitOn "\t" with
-    | ["DEF", name, lineStr, startStr, endStr] =>
-      match lineStr.toNat?, startStr.toNat?, endStr.toNat? with
-      | some defLine, some defStart, some defEnd =>
-        groups.push { name, defLine, defStart, defEnd, usages := #[] }
-      | _, _, _ => groups
-    | ["USE", startStr, endStr] =>
-      match startStr.toNat?, endStr.toNat? with
-      | some uStart, some uEnd =>
-        if h : groups.size > 0 then
-          let lastIdx := groups.size - 1
-          let last := groups[lastIdx]'(by omega)
-          groups.set lastIdx { last with usages := last.usages.push (uStart, uEnd) } (by omega)
-        else groups
-      | _, _ => groups
-    | _ => groups
+/-- Parse TSV lines emitted by `queryLocalFVarsViaLean` into `Array LocalFVarGroup` restricted to
+    `[declStartLine..declEndLine]`, attaching any in-range `ORPHAN` tactic-copied usages (e.g.
+    `if h :` hypotheses referenced inside `decreasing_by`) to their unique matching `LocalFVarGroup`. -/
+def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat) : Array LocalFVarGroup :=
+  let (groups, orphans, _) :=
+    (output.splitOn "\n").foldl
+      (init := ((#[] : Array LocalFVarGroup), (#[] : Array (String × Nat × Nat × Nat)), false))
+      fun (groups, orphans, keepUses) rawLine =>
+        match rawLine.splitOn "\t" with
+        | ["DEF", name, lineStr, startStr, endStr] =>
+          match lineStr.toNat?, startStr.toNat?, endStr.toNat? with
+          | some defLine, some defStart, some defEnd =>
+            if declStartLine ≤ defLine && defLine ≤ declEndLine then
+              (groups.push { name, defLine, defStart, defEnd, usages := #[] }, orphans, true)
+            else
+              (groups, orphans, false)
+          | _, _, _ => (groups, orphans, false)
+        | ["USE", startStr, endStr] =>
+          if keepUses then
+            match startStr.toNat?, endStr.toNat? with
+            | some uStart, some uEnd =>
+              if h : groups.size > 0 then
+                let lastIdx := groups.size - 1
+                let last := groups[lastIdx]'(by omega)
+                (groups.set lastIdx { last with usages := last.usages.push (uStart, uEnd) } (by omega), orphans, true)
+              else (groups, orphans, false)
+            | _, _ => (groups, orphans, keepUses)
+          else (groups, orphans, false)
+        | ["ORPHAN", name, lineStr, startStr, endStr] =>
+          match lineStr.toNat?, startStr.toNat?, endStr.toNat? with
+          | some uLine, some uStart, some uEnd =>
+            if declStartLine ≤ uLine && uLine ≤ declEndLine then
+              (groups, orphans.push (name, uLine, uStart, uEnd), keepUses)
+            else (groups, orphans, keepUses)
+          | _, _, _ => (groups, orphans, keepUses)
+        | _ => (groups, orphans, keepUses)
+  orphans.foldl (init := groups) fun acc (orphanName, uLine, uStart, uEnd) =>
+    let matchingIndices :=
+      (List.range acc.size).filter fun idx =>
+        if h : idx < acc.size then (acc[idx]'h).name == orphanName else false
+    if matchingIndices.isEmpty then
+      acc.push { name := orphanName, defLine := uLine, defStart := uStart, defEnd := uEnd, usages := #[] }
+    else
+      matchingIndices.foldl (init := acc) fun inner idx =>
+        if h : idx < inner.size then
+          let g := inner[idx]'h
+          inner.set idx { g with usages := g.usages.push (uStart, uEnd) } h
+        else inner
 
-/-- Query Lean's elaborator (in a zero-`unsafe` subprocess with full notation/macro initializers)
-    for all `FVarId`-grouped local binders inside `[declStartLine..declEndLine]` of `filePath`. -/
+/-- Per-process cache mapping `filePath` to the full-file TSV emitted by `queryLocalFVarsViaLean`,
+    so `--batch` renames touching dozens/hundreds of locals in one file elaborate it only once. -/
+initialize localFVarFileCache : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
+
+/-- Query Lean's elaborator (in a zero-`unsafe` subprocess with full notation/macro initializers,
+    cached once per `filePath`) for all `FVarId`-grouped local binders inside
+    `[declStartLine..declEndLine]` of `filePath`. -/
 def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) : IO (Except String (Array LocalFVarGroup)) := do
+  let cache ← localFVarFileCache.get
+  if let some cachedOutput := cache[filePath]? then
+    return .ok (parseLocalFVarOutput cachedOutput declStartLine declEndLine)
   let searchPaths ← discoverLeanSearchPaths
   let searchListLiteral :=
     "[" ++ String.intercalate ", " (searchPaths.map fun p => s!"⟨\"{p}\"⟩") ++ "]"
@@ -538,17 +663,29 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     "    | .fvar _ _ =>\n" ++
     "      if let some d := info.definition then\n" ++
     "        let dLine := d.range.start.line + 1\n" ++
-    s!"        if {declStartLine} ≤ dLine && dLine ≤ {declEndLine} then\n" ++
-    "          let ds := (fileMap.lspPosToUtf8Pos d.range.start).byteIdx\n" ++
-    "          let de := (fileMap.lspPosToUtf8Pos d.range.end).byteIdx\n" ++
-    "          if ds < de && de ≤ source.utf8ByteSize then\n" ++
-    "            let name := String.Pos.Raw.extract source ⟨ds⟩ ⟨de⟩\n" ++
-    "            IO.println s!\"DEF\\t{name}\\t{dLine}\\t{ds}\\t{de}\"\n" ++
-    "            for u in info.usages do\n" ++
-    "              let us := (fileMap.lspPosToUtf8Pos u.range.start).byteIdx\n" ++
-    "              let ue := (fileMap.lspPosToUtf8Pos u.range.end).byteIdx\n" ++
-    "              if us < ue && ue ≤ source.utf8ByteSize && String.Pos.Raw.extract source ⟨us⟩ ⟨ue⟩ == name then\n" ++
+    "        let ds := (fileMap.lspPosToUtf8Pos d.range.start).byteIdx\n" ++
+    "        let de := (fileMap.lspPosToUtf8Pos d.range.end).byteIdx\n" ++
+    "        if ds < de && de ≤ source.utf8ByteSize then\n" ++
+    "          let name := String.Pos.Raw.extract source ⟨ds⟩ ⟨de⟩\n" ++
+    "          IO.println s!\"DEF\\t{name}\\t{dLine}\\t{ds}\\t{de}\"\n" ++
+    "          for u in info.usages do\n" ++
+    "            let us := (fileMap.lspPosToUtf8Pos u.range.start).byteIdx\n" ++
+    "            let ue := (fileMap.lspPosToUtf8Pos u.range.end).byteIdx\n" ++
+    "            if us < ue && ue ≤ source.utf8ByteSize then\n" ++
+    "              let uText := String.Pos.Raw.extract source ⟨us⟩ ⟨ue⟩\n" ++
+    "              if uText == name then\n" ++
     "                IO.println s!\"USE\\t{us}\\t{ue}\"\n" ++
+    "              else\n" ++
+    "                let uLine := u.range.start.line + 1\n" ++
+    "                IO.println s!\"ORPHAN\\t{uText}\\t{uLine}\\t{us}\\t{ue}\"\n" ++
+    "      else\n" ++
+    "        for u in info.usages do\n" ++
+    "          let uLine := u.range.start.line + 1\n" ++
+    "          let us := (fileMap.lspPosToUtf8Pos u.range.start).byteIdx\n" ++
+    "          let ue := (fileMap.lspPosToUtf8Pos u.range.end).byteIdx\n" ++
+    "          if us < ue && ue ≤ source.utf8ByteSize then\n" ++
+    "            let uName := String.Pos.Raw.extract source ⟨us⟩ ⟨ue⟩\n" ++
+    "            IO.println s!\"ORPHAN\\t{uName}\\t{uLine}\\t{us}\\t{ue}\"\n" ++
     "    | .const _ _ => pure ()\n" ++
     "#eval mainCheck\n"
   let child ← IO.Process.spawn {
@@ -563,46 +700,266 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
   let code ← child.wait
   if code != 0 then
     return .error s!"Lean elaboration subprocess failed on `{filePath}`: {stderr.trimAscii.toString}"
-  return .ok (parseLocalFVarOutput stdout)
+  localFVarFileCache.modify fun m => m.insert filePath stdout
+  return .ok (parseLocalFVarOutput stdout declStartLine declEndLine)
 
-/-- Select the unique `LocalFVarGroup` matching `oldLocal` (and optional `lineFilter?`), rejecting
-    ambiguous shadowed binders with an explicit `@<line>` suggestion. -/
-def selectUniqueLocalGroup (groups : Array LocalFVarGroup) (oldLocal : String)
-    (lineFilter? : Option Nat) (filePath : String) : Except String LocalFVarGroup :=
+/-- Filter mode for local binder lookup inside a declaration:
+    - `.unique`: require a single matching binder (error on shadowing)
+    - `.atLine line`: select the binder defined on `line` (`@<line>`)
+    - `.all`: select all shadowed binders of `oldLocal` inside the declaration (`@*`) -/
+inductive LocalLineFilter where
+  | unique
+  | atLine (line : Nat)
+  | all
+  deriving DecidableEq, Repr
+
+/-- Select the matching `LocalFVarGroup`(s) for `oldLocal` under `lineFilter`, rejecting
+    ambiguous shadowed binders under `.unique` with an explicit `@<line>` / `@*` suggestion. -/
+def selectLocalGroups (groups : Array LocalFVarGroup) (oldLocal : String)
+    (lineFilter : LocalLineFilter) (filePath : String) : Except String (Array LocalFVarGroup) :=
   let matching := groups.filter fun group =>
-    group.name == oldLocal && (match lineFilter? with | none => true | some l => group.defLine == l)
-  if h0 : matching.size = 0 then
+    group.name == oldLocal &&
+      (match lineFilter with | .unique | .all => true | .atLine l => group.defLine == l)
+  if matching.size == 0 then
     .error s!"Local variable/parameter `{oldLocal}` not found in `{filePath}`."
-  else if h1 : matching.size = 1 then
-    .ok (matching[0]'(by omega))
+  else if matching.size == 1 || lineFilter == .all then
+    .ok matching
   else
     let lines := String.intercalate ", " (matching.toList.map fun g => s!"{oldLocal}@{g.defLine}")
-    .error s!"Ambiguous shadowed local `{oldLocal}` in `{filePath}`; disambiguate with one of: {lines}"
+    .error s!"Ambiguous shadowed local `{oldLocal}` in `{filePath}`; disambiguate with `{oldLocal}@*` or one of: {lines}"
 
 /-- Collect `ReferenceSite`s for a local parameter/variable. -/
 def collectLocalReferenceSites (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal : String)
-    (lineFilter? : Option Nat) : IO (Except String (Array ReferenceSite)) := do
+    (lineFilter : LocalLineFilter) : IO (Except String (Array ReferenceSite)) := do
   match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine with
   | .error msg => return .error msg
   | .ok groups =>
-    match selectUniqueLocalGroup groups oldLocal lineFilter? filePath with
+    match selectLocalGroups groups oldLocal lineFilter filePath with
     | .error msg => return .error msg
-    | .ok group =>
+    | .ok selected =>
       let source ← IO.FS.readFile filePath
       let fileMap := FileMap.ofString source
-      let defPos := fileMap.toPosition ⟨group.defStart⟩
-      let initial := #[({ filePath, line := defPos.line, column := defPos.column, isDefinition := true, text := oldLocal } : ReferenceSite)]
-      let all := group.usages.foldl (init := initial) fun acc (uStart, _) =>
-        let pos := fileMap.toPosition ⟨uStart⟩
-        acc.push { filePath, line := pos.line, column := pos.column, isDefinition := false, text := oldLocal }
+      let all := selected.foldl (init := #[]) fun outer group =>
+        let defPos := fileMap.toPosition ⟨group.defStart⟩
+        let withDef := outer.push ({ filePath, line := defPos.line, column := defPos.column, isDefinition := true, text := oldLocal } : ReferenceSite)
+        group.usages.foldl (init := withDef) fun acc (uStart, _) =>
+          let pos := fileMap.toPosition ⟨uStart⟩
+          acc.push { filePath, line := pos.line, column := pos.column, isDefinition := false, text := oldLocal }
       return .ok all
+
+/-- Collect parameter-name edits in `@[... specialize/nospecialize ... oldLocal ...]` attribute lines
+    at or just before `declStartLine` (supporting multi-line attributes). -/
+def collectSpecializeAndNamedArgEdits (source : String) (declStartLine _declEndLine : Nat)
+    (oldLocal newLocal : String) : Array ByteEdit :=
+  let attrStartLine := if declStartLine > 8 then declStartLine - 8 else 1
+  let lines := source.splitOn "\n"
+  let isIdentChar (c : Char) : Bool :=
+    c.isAlphanum || c == '_' || c == '\'' || c == '?' || c == '!'
+  let rec scanLines (remaining : List String) (lineNum byteOffset : Nat) (inSpec : Bool)
+      (acc : Array ByteEdit) : Array ByteEdit :=
+    match remaining with
+    | [] => acc
+    | line :: rest =>
+      let lineBytes := line.utf8ByteSize
+      let inWindow := attrStartLine ≤ lineNum && lineNum ≤ declStartLine
+      let trimmed := line.trimAscii.toString
+      let resetSpec := !inWindow || trimmed.isEmpty
+      let activeSpec := if resetSpec then false else inSpec || (line.splitOn "specialize").length > 1
+      let nextAcc :=
+        if inWindow && activeSpec && (line.splitOn oldLocal).length > 1 then
+          let parts := line.splitOn oldLocal
+          let (_, edits) := parts.dropLast.foldl (init := (0, acc)) fun (off, inner) part =>
+            let mStart := off + part.utf8ByteSize
+            let mEnd := mStart + oldLocal.utf8ByteSize
+            let beforeOk :=
+              match part.toList.getLast? with
+              | none => true
+              | some c => !isIdentChar c
+            let afterSlice := String.Pos.Raw.extract line ⟨mEnd⟩ ⟨lineBytes⟩
+            let afterOk :=
+              match afterSlice.toList.head? with
+              | none => true
+              | some c => !isIdentChar c
+            let prefixText := String.Pos.Raw.extract line ⟨0⟩ ⟨mStart⟩
+            let stillInSpec :=
+              (inSpec || (prefixText.splitOn "specialize").length > 1) &&
+              (prefixText.splitOn "]").length == 1
+            let nextInner :=
+              if beforeOk && afterOk && stillInSpec then
+                inner.push { startByte := byteOffset + mStart, endByte := byteOffset + mEnd, replacement := newLocal }
+              else inner
+            (mEnd, nextInner)
+          edits
+        else acc
+      let nextInSpec := activeSpec && !line.contains ']'
+      scanLines rest (lineNum + 1) (byteOffset + lineBytes + 1) nextInSpec nextAcc
+  scanLines lines 1 0 false #[]
+
+/-- Scan forward from a call site `callEndByte` in `source` through its argument list (including
+    indented multi-line continuation lines) for top-level named arguments `(oldLocal := ...)`
+    outside comments and strings, stopping at infix operators or delimiter keywords. -/
+def collectNamedArgEditsAfterCall (source : String) (callEndByte : Nat) (oldLocal newLocal : String) :
+    Array ByteEdit :=
+  let bytes := source.toUTF8
+  let isIdentByte (b : UInt8) : Bool :=
+    let c := Char.ofNat b.toNat
+    c.isAlphanum || c == '_' || c == '\'' || c == '?' || c == '!' || b >= 128
+  let isWsByte (b : UInt8) : Bool :=
+    match Char.ofNat b.toNat with
+    | ' ' | '\t' | '\n' | '\r' => true
+    | _ => false
+  let isStopKeyword (word : String) : Bool :=
+    match word with
+    | "then" | "else" | "in" | "where" | "with" | "do" | "by" | "fun"
+    | "let" | "have" | "match" | "return" | "if" | "for" | "def" | "theorem"
+    | "private" | "end" | "namespace" => true
+    | _ => false
+  let isDepth0StopChar (c : Char) : Bool :=
+    match c with
+    | ')' | ']' | '}' | ',' | ';' | '|' | '+' | '*' | '<' | '>' | '=' | '&' | '%' | '^' => true
+    | _ => false
+  let rec lineStartBefore (bytes : ByteArray) (k : Nat) : Nat :=
+    match k with
+    | 0 => 0
+    | prev + 1 =>
+      if h : prev < bytes.size then
+        if bytes[prev]'h == '\n'.toNat.toUInt8 then prev + 1
+        else lineStartBefore bytes prev
+      else 0
+  let rec countIndent (bytes : ByteArray) (k acc : Nat) : Nat :=
+    if hk : k < bytes.size then
+      let b := bytes[k]'hk
+      if b == ' '.toNat.toUInt8 || b == '\t'.toNat.toUInt8 then countIndent bytes (k + 1) (acc + 1)
+      else acc
+    else acc
+  termination_by bytes.size - k
+  let callLineIndent := countIndent bytes (lineStartBefore bytes (min callEndByte bytes.size)) 0
+  let rec skipWs (bytes : ByteArray) (k : Nat) : Nat :=
+    if hk : k < bytes.size then
+      if isWsByte (bytes[k]'hk) then skipWs bytes (k + 1) else k
+    else k
+  termination_by bytes.size - k
+  let rec endIdent (bytes : ByteArray) (k : Nat) : Nat :=
+    if hk : k < bytes.size then
+      if isIdentByte (bytes[k]'hk) then endIdent bytes (k + 1) else k
+    else k
+  termination_by bytes.size - k
+  let rec scan (bytes : ByteArray) (pos depth blockDepth : Nat) (inLine inString : Bool)
+      (acc : Array ByteEdit) : Array ByteEdit :=
+    if h : pos < bytes.size then
+      let b := bytes[pos]'h
+      let c := Char.ofNat b.toNat
+      if inLine then
+        if c == '\n' then
+          if depth == 0 then
+            let nextIndent := countIndent bytes (pos + 1) 0
+            let afterIndent := pos + 1 + nextIndent
+            if nextIndent > callLineIndent && afterIndent < bytes.size then
+              scan bytes afterIndent 0 0 false false acc
+            else acc
+          else scan bytes (pos + 1) depth 0 false false acc
+        else scan bytes (pos + 1) depth 0 true false acc
+      else if blockDepth > 0 then
+        if hN : pos + 1 < bytes.size then
+          let bn := bytes[pos + 1]'hN
+          if c == '/' && bn == '-'.toNat.toUInt8 then
+            scan bytes (pos + 2) depth (blockDepth + 1) false false acc
+          else if c == '-' && bn == '/'.toNat.toUInt8 then
+            scan bytes (pos + 2) depth (blockDepth - 1) false false acc
+          else scan bytes (pos + 1) depth blockDepth false false acc
+        else scan bytes (pos + 1) depth blockDepth false false acc
+      else if inString then
+        if c == '\\' && pos + 1 < bytes.size then scan bytes (pos + 2) depth 0 false true acc
+        else if c == '"' then scan bytes (pos + 1) depth 0 false false acc
+        else scan bytes (pos + 1) depth 0 false true acc
+      else if c == '"' then
+        scan bytes (pos + 1) depth 0 false true acc
+      else if hN : pos + 1 < bytes.size then
+        let bn := bytes[pos + 1]'hN
+        if c == '-' && bn == '-'.toNat.toUInt8 then
+          scan bytes (pos + 2) depth 0 true false acc
+        else if c == '/' && bn == '-'.toNat.toUInt8 then
+          scan bytes (pos + 2) depth 1 false false acc
+        else if depth == 0 then
+          if c == '\n' then
+            let nextIndent := countIndent bytes (pos + 1) 0
+            let afterIndent := pos + 1 + nextIndent
+            if nextIndent > callLineIndent && afterIndent < bytes.size then
+              scan bytes afterIndent 0 0 false false acc
+            else acc
+          else if isDepth0StopChar c then
+            acc
+          else if (c == ':' && bn == '='.toNat.toUInt8) || (c == '=' && bn == '>'.toNat.toUInt8) then
+            acc
+          else if c == '(' then
+            let idStart := skipWs bytes (pos + 1)
+            let idEnd := endIdent bytes idStart
+            let afterId := skipWs bytes idEnd
+            let isNamedArg :=
+              if hColon : afterId + 1 < bytes.size then
+                bytes[afterId]'(by omega) == ':'.toNat.toUInt8 &&
+                bytes[afterId + 1]'hColon == '='.toNat.toUInt8
+              else false
+            let nextAcc :=
+              if isNamedArg && idStart < idEnd &&
+                  String.Pos.Raw.extract source ⟨idStart⟩ ⟨idEnd⟩ == oldLocal then
+                acc.push { startByte := idStart, endByte := idEnd, replacement := newLocal }
+              else acc
+            scan bytes (pos + 1) 1 0 false false nextAcc
+          else if c == '[' || c == '{' then
+            scan bytes (pos + 1) 1 0 false false acc
+          else if isIdentByte b then
+            let idEnd := max (endIdent bytes (pos + 1)) (pos + 1)
+            let word := String.Pos.Raw.extract source ⟨pos⟩ ⟨idEnd⟩
+            if isStopKeyword word then acc
+            else scan bytes idEnd 0 0 false false acc
+          else
+            scan bytes (pos + 1) 0 0 false false acc
+        else
+          match c with
+          | '(' | '[' | '{' => scan bytes (pos + 1) (depth + 1) 0 false false acc
+          | ')' | ']' | '}' => scan bytes (pos + 1) (depth - 1) 0 false false acc
+          | _ => scan bytes (pos + 1) depth 0 false false acc
+      else if depth == 0 then
+        if c == '\n' || isDepth0StopChar c then acc
+        else scan bytes (pos + 1) 0 0 false false acc
+      else
+        match c with
+        | '(' | '[' | '{' => scan bytes (pos + 1) (depth + 1) 0 false false acc
+        | ')' | ']' | '}' => scan bytes (pos + 1) (depth - 1) 0 false false acc
+        | _ => scan bytes (pos + 1) depth 0 false false acc
+    else acc
+  termination_by bytes.size - pos
+  scan bytes callEndByte 0 0 false false #[]
+
+/-- Collect cross-file `FileRenamePlan`s for named arguments `(oldLocal := ...)` at all `.ilean`
+    call sites of `(parentMod, parentConst)`. -/
+def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
+    (parentMod parentConst oldLocal newLocal : String) : IO (Array FileRenamePlan) := do
+  let mut plans : Array FileRenamePlan := #[]
+  let key : Lsp.RefIdent := .const parentMod parentConst
+  let privKey : Lsp.RefIdent := .const parentMod s!"_private.{parentMod}.0.{parentConst}"
+  for entry in ileans do
+    let usages1 := match entry.ilean.references.get? key with | some info => info.usages | none => #[]
+    let usages2 := match entry.ilean.references.get? privKey with | some info => info.usages | none => #[]
+    let allUsages := usages1 ++ usages2
+    if !allUsages.isEmpty then
+      let source ← IO.FS.readFile entry.sourcePath
+      let fileMap := FileMap.ofString source
+      let mut edits : Array ByteEdit := #[]
+      for loc in allUsages do
+        let endByte := (fileMap.lspPosToUtf8Pos { line := loc.endPosLine, character := loc.endPosCharacter }).byteIdx
+        edits := edits ++ collectNamedArgEditsAfterCall source endByte oldLocal newLocal
+      if !edits.isEmpty then
+        plans := plans.push { filePath := entry.sourcePath, edits }
+  return plans
 
 /-- Collect exact `FVarId`-scoped byte edits for renaming a local parameter/variable, rejecting
     shadowing ambiguity and local capture collisions (ignoring locals vacated in the same batch). -/
 def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal newLocal : String)
-    (lineFilter? : Option Nat) (vacatedLocals : Std.HashSet String := {}) :
+    (lineFilter : LocalLineFilter) (vacatedLocals : Std.HashSet String := {}) :
     IO (Except String FileRenamePlan) := do
   match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine with
   | .error msg => return .error msg
@@ -610,13 +967,16 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     if newLocal != oldLocal && !vacatedLocals.contains newLocal &&
         groups.any (fun g => g.name == newLocal) then
       return .error s!"Collision: local binder `{newLocal}` already exists in this declaration in `{filePath}`."
-    match selectUniqueLocalGroup groups oldLocal lineFilter? filePath with
+    match selectLocalGroups groups oldLocal lineFilter filePath with
     | .error msg => return .error msg
-    | .ok group =>
-      let initial := #[({ startByte := group.defStart, endByte := group.defEnd, replacement := newLocal } : ByteEdit)]
-      let edits := group.usages.foldl (init := initial) fun acc (uStart, uEnd) =>
-        acc.push { startByte := uStart, endByte := uEnd, replacement := newLocal }
-      return .ok { filePath, edits }
+    | .ok selected =>
+      let fvarEdits := selected.foldl (init := #[]) fun outer group =>
+        let withDef := outer.push ({ startByte := group.defStart, endByte := group.defEnd, replacement := newLocal } : ByteEdit)
+        group.usages.foldl (init := withDef) fun acc (uStart, uEnd) =>
+          acc.push { startByte := uStart, endByte := uEnd, replacement := newLocal }
+      let source ← IO.FS.readFile filePath
+      let extraEdits := collectSpecializeAndNamedArgEdits source declStartLine declEndLine oldLocal newLocal
+      return .ok { filePath, edits := fvarEdits ++ extraEdits }
 
 /-- Collect `import <oldModule>` byte edits in `source` using Lean's real header parser. -/
 def collectModuleImportEditsInSource (source filePath oldModule newModule : String) : IO (Array ByteEdit) := do
