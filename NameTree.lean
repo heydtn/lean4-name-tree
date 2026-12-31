@@ -1149,6 +1149,32 @@ def splitLocalBinder (text : String) : String × Option String :=
     else (text, none)
   | _ => (text, none)
 
+/-- Normalize a relative file/directory path by stripping repeated leading `"./"` prefixes
+    and any trailing `"/"` (when length > 1). -/
+def normalizeRelativePath (p : String) : String :=
+  let rec stripLeading (fuel : Nat) (s : String) : String :=
+    match fuel with
+    | 0 => s
+    | remaining + 1 =>
+      if s.startsWith "./" then stripLeading remaining (s.drop 2).toString
+      else s
+  let noLead := stripLeading p.length p
+  if noLead.length > 1 && noLead.endsWith "/" then
+    String.ofList (noLead.toList.take (noLead.length - 1))
+  else noLead
+
+theorem normalizeRelativePath_of_clean (p : String)
+    (hNoLead : p.startsWith "./" = false) (hNoTrail : (p.length > 1 && p.endsWith "/") = false) :
+    normalizeRelativePath p = p := by
+  unfold normalizeRelativePath
+  have hStrip : normalizeRelativePath.stripLeading p.length p = p := by
+    cases hLen : p.length with
+    | zero => rfl
+    | succ n =>
+      unfold normalizeRelativePath.stripLeading
+      simp [hNoLead]
+  simp [hStrip, hNoTrail]
+
 /-- Parse a unified `<target>` string into `ParsedTarget`. -/
 def parseTarget (raw : String) : ParsedTarget :=
   let (withoutLine, lineHint) := splitLineHint raw
@@ -1156,16 +1182,12 @@ def parseTarget (raw : String) : ParsedTarget :=
   match beforeHash.splitOn ":" with
   | [filePart, symPart] =>
     if !filePart.isEmpty && !symPart.isEmpty then
-      { raw, fileHint? := some filePart, symbol? := some symPart, localBinder?, lineHint }
+      { raw, fileHint? := some (normalizeRelativePath filePart), symbol? := some symPart, localBinder?, lineHint }
     else
       { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint }
   | _ =>
     if beforeHash.endsWith ".lean" || beforeHash.endsWith "/" || beforeHash.contains '/' then
-      let cleaned :=
-        if beforeHash.length > 1 && beforeHash.endsWith "/" then
-          String.ofList (beforeHash.toList.take (beforeHash.length - 1))
-        else beforeHash
-      { raw, fileHint? := some cleaned, symbol? := none, localBinder?, lineHint }
+      { raw, fileHint? := some (normalizeRelativePath beforeHash), symbol? := none, localBinder?, lineHint }
     else
       { raw, fileHint? := none, symbol? := some beforeHash, localBinder?, lineHint }
 
@@ -1388,6 +1410,8 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
   match target.fileHint?, target.symbol?, target.localBinder? with
   | some filePath, none, none =>
     if filePath.endsWith ".lean" then
+      if !(← (filePath : System.FilePath).pathExists) then
+        return .error s!"File `{filePath}` does not exist."
       return .ok (.fileModule filePath (← resolveFilePathToModuleName filePath))
     else
       return .error s!"Target `{target.raw}` is a directory; specify a `.lean` file or symbol."
@@ -1790,6 +1814,9 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
   let mut claimedFiles : Std.HashMap String String := {}
   let mut seenSourceFiles : Std.HashSet String := {}
+  let mut seenSourceGlobals : Std.HashSet String := {}
+  let mut seenSourceSyntaxCats : Std.HashSet String := {}
+  let mut seenSourceLocals : Std.HashSet String := {}
   for (rawTarget, newName) in pairs do
     if !isValidLeanIdentifier newName then
       IO.eprintln s!"[name-tree] Error: Invalid Lean identifier `{newName}`."
@@ -1799,6 +1826,10 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     | .ok resolved =>
       match resolved with
       | .syntaxCategory _ _ oldCat =>
+        if seenSourceSyntaxCats.contains oldCat then
+          IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of syntax category `{oldCat}`."
+          return 1
+        seenSourceSyntaxCats := seenSourceSyntaxCats.insert oldCat
         if let some prevTarget := claimedGlobals[s!"syntax_cat:{newName}"]? then
           IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to syntax category `{newName}`."
           return 1
@@ -1806,6 +1837,11 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         if newName != oldCat then
           vacatedGlobals := vacatedGlobals.insert s!"syntax_cat:{oldCat}"
       | .globalDecl _ modStr fullConst _ =>
+        let sourceKey := s!"{modStr}:{fullConst}"
+        if seenSourceGlobals.contains sourceKey then
+          IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of `{fullConst}`."
+          return 1
+        seenSourceGlobals := seenSourceGlobals.insert sourceKey
         let newFull := renamedFullConstName fullConst newName
         if let some prevTarget := claimedGlobals[newFull]? then
           IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to `{newFull}`."
@@ -1815,6 +1851,16 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
           vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
       | .localBinder filePath _ sLine eLine oldLocal lineFilter _ _ =>
         let scopeKey := s!"{filePath}:{sLine}:{eLine}"
+        let lineFilterKey :=
+          match lineFilter with
+          | .unique => "unique"
+          | .atLine ln => s!"atLine:{ln}"
+          | .all => "all"
+        let sourceLocalKey := s!"{scopeKey}:{oldLocal}:{lineFilterKey}"
+        if seenSourceLocals.contains sourceLocalKey then
+          IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of local `{oldLocal}`."
+          return 1
+        seenSourceLocals := seenSourceLocals.insert sourceLocalKey
         let claimKey := s!"{scopeKey}:{newName}"
         if let some (prevTarget, prevOldLocal, prevLineFilter) := claimedLocals[claimKey]? then
           let sameShadowedGroup :=
@@ -1850,6 +1896,9 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
     | .ok (plans, fileMove?) =>
       allPlans := allPlans ++ plans
       if let some mv := fileMove? then fileRenames := fileRenames.push mv
+  match ← validateNoOverlappingEdits allPlans with
+  | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
+  | .ok () => pure ()
   if dryRun then
     let report ← printRenamePreview allPlans
     for (oldP, newP) in fileRenames do

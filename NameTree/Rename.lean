@@ -401,6 +401,23 @@ def collectPunnedStructFieldRanges (cmds : Array Syntax) : Std.HashSet (Nat × N
     | _, acc => acc
   cmds.foldl (fun acc cmd => walk cmd acc) {}
 
+/-- Return `true` iff `slice` is a non-empty dotted Lean identifier (only `.` and valid Lean
+    identifier characters; rejects compound `.ilean` spans containing whitespace, parens, etc.). -/
+def isDottedIdentifierSlice (slice : String) : Bool :=
+  !slice.isEmpty && slice.toList.all fun ch =>
+    let code := ch.val
+    ch == '.' || ch.isAlphanum || ch == '_' || ch == '\'' || ch == '?' || ch == '!' ||
+      (0x0370 ≤ code && code ≤ 0x03FF) || (0x2070 ≤ code && code ≤ 0x209F) ||
+      (0x00B2 ≤ code && code ≤ 0x00B9)
+
+theorem isDottedIdentifierSlice_of_contains_space (slice : String)
+    (hSpace : ' ' ∈ slice.toList) : isDottedIdentifierSlice slice = false := by
+  unfold isDottedIdentifierSlice
+  cases hEmpty : slice.isEmpty
+  · simp only [Bool.not_false, Bool.true_and, List.all_eq_false]
+    exact ⟨' ', hSpace, by decide⟩
+  · simp
+
 /-- Collect byte edits from `locations` in `source` by replacing the matching identifier component,
     expanding punned struct fields `{ oldName }` to `{ newShort := oldShort }` when renaming a
     structure field (`isStructField = true`) or `{ oldShort := newShort }` when renaming a non-field
@@ -413,19 +430,21 @@ def collectEditsFromLocations (source : String) (fileMap : FileMap)
     let (startByte, endByte) := locationToByteRange fileMap location
     if startByte < endByte && endByte ≤ source.utf8ByteSize then
       let slice := String.Pos.Raw.extract source ⟨startByte⟩ ⟨endByte⟩
-      let replaced? :=
-        if replaceAnyComponent then replaceDottedComponent slice oldShort newShort
-        else replaceLastIdentifierComponent slice oldShort newShort
-      match replaced? with
-      | some replacement =>
-        if replacement != slice then
-          let finalReplacement :=
-            if !replaceAnyComponent && slice == oldShort && punnedRanges.contains (startByte, endByte) then
-              if isStructField then s!"{newShort} := {oldShort}" else s!"{oldShort} := {newShort}"
-            else replacement
-          edits.push { startByte, endByte, replacement := finalReplacement }
-        else edits
-      | none => edits
+      if !isDottedIdentifierSlice slice then edits
+      else
+        let replaced? :=
+          if replaceAnyComponent then replaceDottedComponent slice oldShort newShort
+          else replaceLastIdentifierComponent slice oldShort newShort
+        match replaced? with
+        | some replacement =>
+          if replacement != slice then
+            let finalReplacement :=
+              if !replaceAnyComponent && slice == oldShort && punnedRanges.contains (startByte, endByte) then
+                if isStructField then s!"{newShort} := {oldShort}" else s!"{oldShort} := {newShort}"
+              else replacement
+            edits.push { startByte, endByte, replacement := finalReplacement }
+          else edits
+        | none => edits
     else edits
 
 /-- A scope frame pushed by `namespace` (`isNamespace = true`) or `section` (`isNamespace = false`). -/
@@ -551,6 +570,16 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
       | some nsId => checkNsIdent stack false nsId acc
       | none => acc
     else acc
+  let rec walkTermOpens (stack : ScopeStack) : Syntax → Array ByteEdit → Array ByteEdit
+    | .node _ kind args, acc =>
+      let acc' :=
+        if kind == ``Parser.Term.open then
+          match args[1]? with
+          | some openDecl => checkOpenDecl stack openDecl acc
+          | none => acc
+        else acc
+      args.foldl (fun current child => walkTermOpens stack child current) acc'
+    | _, acc => acc
   let rec walkCmd (fuel : Nat) (stack : ScopeStack) (stx : Syntax) (acc : Array ByteEdit) :
       ScopeStack × Array ByteEdit :=
     match fuel with
@@ -597,7 +626,7 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
           | some nsId => checkNsIdent stack false nsId acc
           | none => acc
         (stack, acc')
-      else (stack, acc)
+      else (stack, walkTermOpens stack stx acc)
   let (_, edits) := cmds.foldl (init := ([], #[])) fun (stack, acc) cmd => walkCmd 64 stack cmd acc
   return edits
 
@@ -632,7 +661,8 @@ def collectSyntaxQuotationEdits (environment : Environment) (source filePath tar
     | .node _ kind args, acc =>
       let kindStr := kind.toString
       let nowInQuot :=
-        inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+        if (kindStr.splitOn "antiquot").length > 1 then false
+        else inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
       args.foldl (fun current child => walkQuoted nowInQuot child current) acc
     | _, acc => acc
   return cmds.foldl (fun acc cmd => walkQuoted false cmd acc) #[]
@@ -820,7 +850,17 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
   let mut plans : Array FileRenamePlan := #[]
   let key : Lsp.RefIdent := .const parentMod parentConst
   let privKey : Lsp.RefIdent := .const parentMod s!"_private.{parentMod}.0.{parentConst}"
+  let isPrivateParent : Bool :=
+    parentConst.startsWith s!"_private.{parentMod}.0." ||
+    match ileans.find? fun e => e.ilean.module.toString == parentMod with
+    | none => false
+    | some e =>
+      let hasPriv := (e.ilean.references.get? privKey).bind (·.definition?) |>.isSome
+      let hasPub := (e.ilean.references.get? key).bind (·.definition?) |>.isSome
+      hasPriv && !hasPub
   for entry in ileans do
+    if isPrivateParent && entry.ilean.module.toString != parentMod then
+      continue
     let usages1 := match entry.ilean.references.get? key with | some info => info.usages | none => #[]
     let usages2 := match entry.ilean.references.get? privKey with | some info => info.usages | none => #[]
     let allUsages := usages1 ++ usages2
@@ -833,16 +873,27 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
       let usageRanges := allUsages.map (locationToByteRange fileMap)
       let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString
       let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
+      let rec unwrapCallee (fuel : Nat) (stx : Syntax) : Syntax :=
+        match fuel with
+        | 0 => stx
+        | remaining + 1 =>
+          let k := stx.getKind
+          if k == ``Parser.Term.explicitUniv then
+            unwrapCallee remaining (stx.getArgs[0]?.getD stx)
+          else if k == ``Parser.Term.explicit then
+            unwrapCallee remaining (stx.getArgs[1]?.getD stx)
+          else stx
       let matchesCallee (inQuot : Bool) (fnStx : Syntax) : Bool :=
+        let coreFn := unwrapCallee 8 fnStx
         let matchesUsage :=
-          match fnStx.getPos?, fnStx.getTailPos? with
+          match coreFn.getPos?, coreFn.getTailPos? with
           | some fnStart, some fnEnd =>
             usageRanges.any fun (uStart, uEnd) =>
               fnStart.byteIdx ≤ uStart && uEnd == fnEnd.byteIdx
           | _, _ => false
         if matchesUsage then true
         else if inQuot then
-          match fnStx with
+          match coreFn with
           | .ident (.original _ s _ e) _ _ _ =>
             String.Pos.Raw.extract source s e == parentConst
           | _ => false
@@ -917,17 +968,19 @@ def collectChildEditsFromLocations (source : String) (fileMap : FileMap)
     let (startByte, endByte) := locationToByteRange fileMap location
     if startByte < endByte && endByte ≤ source.utf8ByteSize then
       let slice := String.Pos.Raw.extract source ⟨startByte⟩ ⟨endByte⟩
-      let parts := slice.splitOn "."
-      if parts.length > suffixLen then
-        let targetIdx := parts.length - 1 - suffixLen
-        if parts[targetIdx]? == some oldShort then
-          match replaceComponentAt slice targetIdx oldShort newShort with
-          | some replacement =>
-            if replacement != slice then edits.push { startByte, endByte, replacement }
-            else edits
-          | none => edits
+      if !isDottedIdentifierSlice slice then edits
+      else
+        let parts := slice.splitOn "."
+        if parts.length > suffixLen then
+          let targetIdx := parts.length - 1 - suffixLen
+          if parts[targetIdx]? == some oldShort then
+            match replaceComponentAt slice targetIdx oldShort newShort with
+            | some replacement =>
+              if replacement != slice then edits.push { startByte, endByte, replacement }
+              else edits
+            | none => edits
+          else edits
         else edits
-      else edits
     else edits
 
 /-- Collect all cross-file `FileRenamePlan`s for renaming global constant `targetModule`/`targetConst`. -/
@@ -1048,7 +1101,8 @@ def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat)
             else (groups, orphans, keepUses)
           | _, _, _ => (groups, orphans, keepUses)
         | _ => (groups, orphans, keepUses)
-  orphans.foldl (init := groups) fun acc (orphanName, uLine, uStart, uEnd) =>
+  let sortedOrphans := orphans.toList.mergeSort (fun a b => a.2.2.1 ≤ b.2.2.1)
+  sortedOrphans.foldl (init := groups) fun acc (orphanName, uLine, uStart, uEnd) =>
     let matchingIndices :=
       (List.range acc.size).filter fun idx =>
         if h : idx < acc.size then (acc[idx]'h).name == orphanName else false
@@ -1450,6 +1504,17 @@ def printRenamePreview (plans : Array FileRenamePlan) : IO RenameReport := do
       let before := String.Pos.Raw.extract source ⟨edit.startByte⟩ ⟨edit.endByte⟩
       IO.println s!"  line {pos.line}:{pos.column}: `{before}` -> `{edit.replacement}`"
   return { filesTouched := merged.size, editsApplied := totalEdits }
+
+/-- Validate that `plans` (after merging per-file and normalizing) contain zero overlapping byte
+    edits across all files. -/
+def validateNoOverlappingEdits (plans : Array FileRenamePlan) : IO (Except String Unit) := do
+  let merged := mergeFileRenamePlans plans
+  for plan in merged do
+    let source ← IO.FS.readFile plan.filePath
+    let sorted := normalizeByteEdits source plan.edits
+    if hasOverlappingEdits sorted then
+      return .error s!"Refusing to write any files: overlapping byte edits in `{plan.filePath}`."
+  return .ok ()
 
 /-- Two-phase all-or-nothing file writer: validates zero overlapping byte edits across ALL files
     before modifying any file on disk. -/
