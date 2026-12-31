@@ -130,36 +130,69 @@ theorem hasOverlappingEdits_cons_cons_iff (first second : ByteEdit) (rest : List
       first.endByte ≤ second.startByte ∧ hasOverlappingEdits (second :: rest) = false := by
   simp [hasOverlappingEdits, Bool.or_eq_false_iff, Nat.not_lt]
 
+/-- Replace the exact `.`-separated component at 0-based index `idx` if it equals `oldShort`. -/
+def replaceComponentAt (slice : String) (idx : Nat) (oldShort newShort : String) : Option String :=
+  let parts := slice.splitOn "."
+  match parts[idx]? with
+  | some part =>
+    if part == oldShort then
+      some (String.intercalate "." (parts.set idx newShort))
+    else none
+  | none => none
+
+theorem replaceComponentAt_none_of_oob (slice oldShort newShort : String) (idx : Nat)
+    (hOob : (slice.splitOn ".").length ≤ idx) :
+    replaceComponentAt slice idx oldShort newShort = none := by
+  unfold replaceComponentAt
+  simp [List.getElem?_eq_none hOob]
+
 /-- Coalesce two simultaneous punned struct-field edits at the exact same span
-    (`newField := oldName` and `oldName := newLocal`) into `newField := newLocal`. -/
-def coalescePunnedEdits? (first second : ByteEdit) : Option ByteEdit :=
+    (`newField := oldSlice` and `oldSlice := newLocal`) into `newField := newLocal`,
+    independent of edit order. -/
+def coalescePunnedEdits? (oldSlice : String) (first second : ByteEdit) : Option ByteEdit :=
   if first.startByte == second.startByte && first.endByte == second.endByte then
     match first.replacement.splitOn " := ", second.replacement.splitOn " := " with
     | [f1, v1], [f2, v2] =>
-      if v1 == f2 then some { first with replacement := s!"{f1} := {v2}" }
-      else if v2 == f1 then some { first with replacement := s!"{f2} := {v1}" }
+      if v1 == oldSlice && f2 == oldSlice then some { first with replacement := s!"{f1} := {v2}" }
+      else if f1 == oldSlice && v2 == oldSlice then some { first with replacement := s!"{f2} := {v1}" }
       else none
     | _, _ => none
   else none
 
-/-- Deduplicate identical `(startByte, endByte, replacement)` edits, coalesce dual struct-punning
-    edits at the same span, and sort ascending. -/
-def normalizeByteEdits (edits : Array ByteEdit) : List ByteEdit :=
+theorem coalescePunnedEdits?_none_of_diff_span (oldSlice : String) (first second : ByteEdit)
+    (hDiff : first.startByte ≠ second.startByte) :
+    coalescePunnedEdits? oldSlice first second = none := by
+  unfold coalescePunnedEdits?
+  have hBeq : (first.startByte == second.startByte) = false := beq_false_of_ne hDiff
+  simp [hBeq]
+
+/-- Deduplicate identical `(startByte, endByte, replacement)` edits in a first pass, then coalesce
+    dual struct-punning edits at the same span in a second pass, sorted ascending. -/
+def normalizeByteEdits (source : String) (edits : Array ByteEdit) : List ByteEdit :=
   let sorted := edits.toList.mergeSort fun left right =>
     if left.startByte != right.startByte then left.startByte < right.startByte
-    else left.endByte ≤ right.endByte
-  let rec dedup (xs : List ByteEdit) : List ByteEdit :=
+    else if left.endByte != right.endByte then left.endByte < right.endByte
+    else left.replacement ≤ right.replacement
+  let rec dedupExact : List ByteEdit → List ByteEdit
+    | [] => []
+    | [single] => [single]
+    | first :: second :: rest =>
+      if first == second then dedupExact (first :: rest)
+      else first :: dedupExact (second :: rest)
+  let rec coalescePunned (xs : List ByteEdit) : List ByteEdit :=
     match xs with
     | [] => []
     | [single] => [single]
     | first :: second :: rest =>
-      if first == second then dedup (first :: rest)
-      else
-        match coalescePunnedEdits? first second with
-        | some merged => dedup (merged :: rest)
-        | none => first :: dedup (second :: rest)
+      let oldSlice :=
+        if first.startByte ≤ first.endByte && first.endByte ≤ source.utf8ByteSize then
+          String.Pos.Raw.extract source ⟨first.startByte⟩ ⟨first.endByte⟩
+        else ""
+      match coalescePunnedEdits? oldSlice first second with
+      | some merged => coalescePunned (merged :: rest)
+      | none => first :: coalescePunned (second :: rest)
   termination_by xs.length
-  dedup sorted
+  coalescePunned (dedupExact sorted)
 
 /-- Merge multiple `FileRenamePlan`s targeting the same file into one plan per file. -/
 def mergeFileRenamePlans (plans : Array FileRenamePlan) : Array FileRenamePlan :=
@@ -369,10 +402,13 @@ def collectPunnedStructFieldRanges (cmds : Array Syntax) : Std.HashSet (Nat × N
   cmds.foldl (fun acc cmd => walk cmd acc) {}
 
 /-- Collect byte edits from `locations` in `source` by replacing the matching identifier component,
-    expanding punned struct fields `{ oldField }` to `{ newField := oldField }` on field renames. -/
+    expanding punned struct fields `{ oldName }` to `{ newShort := oldShort }` when renaming a
+    structure field (`isStructField = true`) or `{ oldShort := newShort }` when renaming a non-field
+    global value (`isStructField = false`). -/
 def collectEditsFromLocations (source : String) (fileMap : FileMap)
     (locations : Array Lsp.RefInfo.Location) (oldShort newShort : String)
-    (replaceAnyComponent : Bool) (punnedRanges : Std.HashSet (Nat × Nat) := {}) : Array ByteEdit :=
+    (replaceAnyComponent : Bool) (punnedRanges : Std.HashSet (Nat × Nat) := {})
+    (isStructField : Bool := false) : Array ByteEdit :=
   locations.foldl (init := #[]) fun edits location =>
     let (startByte, endByte) := locationToByteRange fileMap location
     if startByte < endByte && endByte ≤ source.utf8ByteSize then
@@ -385,111 +421,184 @@ def collectEditsFromLocations (source : String) (fileMap : FileMap)
         if replacement != slice then
           let finalReplacement :=
             if !replaceAnyComponent && slice == oldShort && punnedRanges.contains (startByte, endByte) then
-              s!"{newShort} := {oldShort}"
+              if isStructField then s!"{newShort} := {oldShort}" else s!"{oldShort} := {newShort}"
             else replacement
           edits.push { startByte, endByte, replacement := finalReplacement }
         else edits
       | none => edits
     else edits
 
-/-- Check whether `slice` written under active namespace stack `nsStack` resolves to `targetConst`. -/
-def matchesNamespaceInStack (nsStack : List String) (slice targetConst : String) : Bool :=
-  let qualified := String.intercalate "." (nsStack ++ slice.splitOn ".")
-  slice == targetConst || qualified == targetConst
+/-- A scope frame pushed by `namespace` (`isNamespace = true`) or `section` (`isNamespace = false`). -/
+abbrev ScopeStack := List (Bool × List String)
 
-/-- Update active namespace stack `nsStack` for a `namespace <id>` or `end <id?>` command. -/
-def stepNamespaceStack (source : String) (nsStack : List String) (stx : Syntax) : List String :=
+/-- Flatten all active `(true, parts)` namespace frames in `stack` in outermost-to-innermost order. -/
+def activeNamespaceParts (stack : ScopeStack) : List String :=
+  stack.foldl (init := []) fun acc (isNs, parts) => if isNs then acc ++ parts else acc
+
+theorem activeNamespaceParts_section_noop (stack : ScopeStack) (parts : List String) :
+    activeNamespaceParts (stack ++ [(false, parts)]) = activeNamespaceParts stack := by
+  simp [activeNamespaceParts]
+
+/-- Pop a named `end <parts>` from a reversed `ScopeStack`, handling single-part, multi-part,
+    and split namespace/section frames cleanly. -/
+def popNamedEnd : ScopeStack → List String → ScopeStack
+  | revStack, [] => revStack
+  | [], _ => []
+  | (isNs, frameParts) :: rest, revParts =>
+    let rf := frameParts.reverse
+    if rf == revParts then rest
+    else if !rf.isEmpty && rf.isPrefixOf revParts then
+      popNamedEnd rest (revParts.drop rf.length)
+    else if revParts.isPrefixOf rf then
+      (isNs, frameParts.take (frameParts.length - revParts.length)) :: rest
+    else
+      rest
+
+/-- Update active `ScopeStack` for a `namespace <id>`, `section <id?>`, or `end <id?>` command. -/
+def stepNamespaceStack (source : String) (stack : ScopeStack) (stx : Syntax) : ScopeStack :=
   let kind := stx.getKind
   if kind == ``Parser.Command.namespace then
     match stx.getArgs[1]? with
     | some (Syntax.ident (.original _ s _ e) _ _ _) =>
-      nsStack ++ (String.Pos.Raw.extract source s e).splitOn "."
-    | _ => nsStack
+      stack ++ [(true, (String.Pos.Raw.extract source s e).splitOn ".")]
+    | _ => stack
+  else if kind == ``Parser.Command.section then
+    let parts :=
+      match stx.getArgs[1]? with
+      | some optId =>
+        match optId.getArgs[0]? with
+        | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+          (String.Pos.Raw.extract source s e).splitOn "."
+        | _ => []
+      | none => []
+    stack ++ [(false, parts)]
   else if kind == ``Parser.Command.end then
     match stx.getArgs[1]? with
     | some optId =>
       match optId.getArgs[0]? with
       | some (Syntax.ident (.original _ s _ e) _ _ _) =>
         let parts := (String.Pos.Raw.extract source s e).splitOn "."
-        if parts.length ≤ nsStack.length then nsStack.take (nsStack.length - parts.length) else []
-      | _ => nsStack
-    | none => nsStack
-  else nsStack
+        (popNamedEnd stack.reverse parts.reverse).reverse
+      | _ => stack.dropLast
+    | none => stack.dropLast
+  else stack
 
-/-- Collect `namespace`/`end`/`open`/`export` header edits matching `targetConst` in `source` via
-    Lean's cached `Parser.parseCommand` AST, tracking active namespace stacks, recursing into
-    `open ... in ...`, and inspecting ONLY namespace-position identifiers (never member lists). -/
+/-- Find the 0-based component index in `slice.splitOn "."` corresponding to `targetConst`'s final
+    component when `slice` resolves to `targetConst` or a child `targetConst.<sub...>` under
+    `activeNs`. When `isRelativeOnly = true` (`namespace`/`end`), resolution is strictly relative to
+    `activeNs` (never root when non-empty). When `isRelativeOnly = false` (`open`/`export`), handles
+    `_root_.` prefix stripping and checks all prefixes of `activeNs` from longest to root. -/
+def findNamespaceComponentIdx? (activeNs : List String) (slice targetConst : String)
+    (isRelativeOnly : Bool) : Option Nat :=
+  let tParts := targetConst.splitOn "."
+  let tLen := tParts.length
+  let sliceParts := slice.splitOn "."
+  if tLen == 0 then none
+  else if !isRelativeOnly && slice.startsWith "_root_." then
+    let rawParts := sliceParts.drop 1
+    if tParts.isPrefixOf rawParts then some tLen else none
+  else if isRelativeOnly then
+    let fullParts := activeNs ++ sliceParts
+    if tParts.isPrefixOf fullParts && tLen > activeNs.length then
+      some (tLen - 1 - activeNs.length)
+    else none
+  else
+    let rec checkPrefix (k : Nat) : Option Nat :=
+      let prefixParts := activeNs.take k
+      let fullParts := prefixParts ++ sliceParts
+      if tParts.isPrefixOf fullParts && tLen > prefixParts.length then
+        some (tLen - 1 - prefixParts.length)
+      else
+        match k with
+        | 0 => none
+        | k' + 1 => checkPrefix k'
+    checkPrefix activeNs.length
+
+/-- Collect `namespace`/`end`/`open`/`export` header edits matching `targetConst` (or a child
+    namespace `targetConst.<sub...>`) in `source` via Lean's cached `Parser.parseCommand` AST,
+    tracking active `ScopeStack`, recursing into `open ... in ...`, and inspecting ONLY
+    namespace-position identifiers (never member lists). -/
 def collectNamespaceCommandEdits (environment : Environment) (source filePath targetConst : String)
     (oldShort newShort : String) : IO (Array ByteEdit) := do
   let cmds ← parseFileCommandsCached environment source filePath
-  let checkNsIdent (nsStack : List String) (identStx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+  let checkNsIdent (stack : ScopeStack) (isRelativeOnly : Bool) (identStx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
     match identStx with
     | .ident (.original _ startPos _ endPos) _ _ _ =>
       let slice := String.Pos.Raw.extract source startPos endPos
-      if matchesNamespaceInStack nsStack slice targetConst then
-        match replaceLastIdentifierComponent slice oldShort newShort with
+      match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst isRelativeOnly with
+      | some compIdx =>
+        match replaceComponentAt slice compIdx oldShort newShort with
         | some replacement =>
           if replacement != slice then
             acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
           else acc
         | none => acc
-      else acc
+      | none => acc
     | _ => acc
-  let checkOpenDecl (nsStack : List String) (openDecl : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+  let checkOpenDecl (stack : ScopeStack) (openDecl : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
     let k := openDecl.getKind
     if k == ``Parser.Command.openSimple then
       match openDecl.getArgs[0]? with
-      | some idList => idList.getArgs.foldl (fun cur idStx => checkNsIdent nsStack idStx cur) acc
+      | some idList => idList.getArgs.foldl (fun cur idStx => checkNsIdent stack false idStx cur) acc
+      | none => acc
+    else if k == ``Parser.Command.openScoped then
+      match openDecl.getArgs[1]? with
+      | some idList => idList.getArgs.foldl (fun cur idStx => checkNsIdent stack false idStx cur) acc
       | none => acc
     else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
             k == ``Parser.Command.openRenaming then
       match openDecl.getArgs[0]? with
-      | some nsId => checkNsIdent nsStack nsId acc
+      | some nsId => checkNsIdent stack false nsId acc
       | none => acc
     else acc
-  let rec walkCmd (fuel : Nat) (nsStack : List String) (stx : Syntax) (acc : Array ByteEdit) :
-      List String × Array ByteEdit :=
+  let rec walkCmd (fuel : Nat) (stack : ScopeStack) (stx : Syntax) (acc : Array ByteEdit) :
+      ScopeStack × Array ByteEdit :=
     match fuel with
-    | 0 => (nsStack, acc)
+    | 0 => (stack, acc)
     | remaining + 1 =>
       let kind := stx.getKind
       if kind == ``Parser.Command.in then
         match stx.getArgs[0]?, stx.getArgs[2]? with
         | some hdr, some body =>
-          let (stack1, acc1) := walkCmd remaining nsStack hdr acc
+          let (stack1, acc1) := walkCmd remaining stack hdr acc
           let (_, acc2) := walkCmd remaining stack1 body acc1
-          (nsStack, acc2)
-        | _, _ => (nsStack, acc)
+          (stack, acc2)
+        | _, _ => (stack, acc)
       else if kind == ``Parser.Command.namespace then
         let acc' :=
           match stx.getArgs[1]? with
-          | some nsId => checkNsIdent nsStack nsId acc
+          | some nsId => checkNsIdent stack true nsId acc
           | none => acc
-        (stepNamespaceStack source nsStack stx, acc')
+        (stepNamespaceStack source stack stx, acc')
+      else if kind == ``Parser.Command.section then
+        (stepNamespaceStack source stack stx, acc)
       else if kind == ``Parser.Command.end then
-        let nextStack := stepNamespaceStack source nsStack stx
+        let nextStack := stepNamespaceStack source stack stx
+        let closedNamespace := activeNamespaceParts stack != activeNamespaceParts nextStack
         let acc' :=
-          match stx.getArgs[1]? with
-          | some optId =>
-            match optId.getArgs[0]? with
-            | some nsId => checkNsIdent nextStack nsId acc
+          if closedNamespace then
+            match stx.getArgs[1]? with
+            | some optId =>
+              match optId.getArgs[0]? with
+              | some nsId => checkNsIdent nextStack true nsId acc
+              | none => acc
             | none => acc
-          | none => acc
+          else acc
         (nextStack, acc')
       else if kind == ``Parser.Command.open then
         let acc' :=
           match stx.getArgs[1]? with
-          | some openDecl => checkOpenDecl nsStack openDecl acc
+          | some openDecl => checkOpenDecl stack openDecl acc
           | none => acc
-        (nsStack, acc')
+        (stack, acc')
       else if kind == ``Parser.Command.export then
         let acc' :=
           match stx.getArgs[1]? with
-          | some nsId => checkNsIdent nsStack nsId acc
+          | some nsId => checkNsIdent stack false nsId acc
           | none => acc
-        (nsStack, acc')
-      else (nsStack, acc)
-  let (_, edits) := cmds.foldl (init := ([], #[])) fun (nsStack, acc) cmd => walkCmd 64 nsStack cmd acc
+        (stack, acc')
+      else (stack, acc)
+  let (_, edits) := cmds.foldl (init := ([], #[])) fun (stack, acc) cmd => walkCmd 64 stack cmd acc
   return edits
 
 /-- Collect qualified identifier edits inside Lean syntax quotations `` `(...) `` and double-backtick
@@ -594,42 +703,115 @@ def findGlobalNameCollision? (ileans : Array LoadedModuleIlean)
               else none
             | .fvar _ _ => none
 
+/-- Count total nested scope depth of `stack` (counting each component of multi-part
+    `namespace A.B` as a separate scope level, matching Lean 4's `end B` semantics). -/
+def scopeDepth (stack : ScopeStack) : Nat :=
+  stack.foldl (init := 0) fun acc (_, parts) => acc + max 1 parts.length
+
+/-- Record opened namespaces from a `Parser.Command.open` AST node scoped to `scopeDepth stack`. -/
+def stepOpenNamespaces (source : String) (stack : ScopeStack)
+    (opened : List (Nat × List String)) (stx : Syntax) : List (Nat × List String) :=
+  if stx.getKind != ``Parser.Command.open then opened
+  else
+    let activeNs := activeNamespaceParts stack
+    let depth := scopeDepth stack
+    let addIdent (cur : List (Nat × List String)) (identStx : Syntax) : List (Nat × List String) :=
+      match identStx with
+      | .ident (.original _ s _ e) _ _ _ =>
+        let slice := String.Pos.Raw.extract source s e
+        let parts := slice.splitOn "."
+        if slice.startsWith "_root_." then
+          (depth, parts.drop 1) :: cur
+        else
+          (List.range (activeNs.length + 1)).foldl (init := cur) fun acc k =>
+            (depth, activeNs.take k ++ parts) :: acc
+      | _ => cur
+    match stx.getArgs[1]? with
+    | some openDecl =>
+      let k := openDecl.getKind
+      if k == ``Parser.Command.openSimple then
+        match openDecl.getArgs[0]? with
+        | some idList => idList.getArgs.foldl addIdent opened
+        | none => opened
+      else if k == ``Parser.Command.openScoped then
+        match openDecl.getArgs[1]? with
+        | some idList => idList.getArgs.foldl addIdent opened
+        | none => opened
+      else if k == ``Parser.Command.openOnly || k == ``Parser.Command.openHiding ||
+              k == ``Parser.Command.openRenaming then
+        match openDecl.getArgs[0]? with
+        | some nsId => addIdent opened nsId
+        | none => opened
+      else opened
+    | none => opened
+
 /-- Collect `(kind := <ident>)` edits inside `macro_rules` / `elab_rules` commands using Lean's
-    real `Parser.parseCommand` `Syntax` AST with active namespace-stack verification. -/
+    real `Parser.parseCommand` `Syntax` AST with active `ScopeStack`, `open` set, and `in` scoping. -/
 def collectKindAttrEditsInSource (environment : Environment) (source filePath targetConst oldShort newShort : String) :
     IO (Array ByteEdit) := do
   let cmds ← parseFileCommandsCached environment source filePath
-  let rec walk (nsStack : List String) : Syntax → Array ByteEdit → Array ByteEdit
-    | .node _ kind args, acc =>
-      let acc' :=
-        if kind == ``Parser.Command.macro_rules || kind == ``Parser.Command.elab_rules then
-          match args[4]? with
-          | some optKind =>
-            let optArgs := optKind.getArgs
-            match optArgs[1]?, optArgs[3]? with
-            | some (Syntax.atom _ "kind"), some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
-              let slice := String.Pos.Raw.extract source startPos endPos
-              if matchesNamespaceInStack nsStack slice targetConst then
-                match replaceLastIdentifierComponent slice oldShort newShort with
-                | some replacement =>
-                  if replacement != slice then
-                    acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
+  let tParts := targetConst.splitOn "."
+  let matchesKindSlice (stack : ScopeStack) (opened : List (Nat × List String)) (slice : String) : Bool :=
+    let sliceParts := slice.splitOn "."
+    let directMatch :=
+      match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst false with
+      | some idx => idx + 1 == sliceParts.length
+      | none => false
+    directMatch ||
+      (!slice.startsWith "_root_." &&
+        opened.any fun (_, openParts) => openParts ++ sliceParts == tParts)
+  let rec walk (fuel : Nat) (stack : ScopeStack) (opened : List (Nat × List String))
+      (stx : Syntax) (acc : Array ByteEdit) : ScopeStack × List (Nat × List String) × Array ByteEdit :=
+    match fuel with
+    | 0 => (stack, opened, acc)
+    | remaining + 1 =>
+      match stx with
+      | .node _ kind args =>
+        if kind == ``Parser.Command.in then
+          match args[0]?, args[2]? with
+          | some hdr, some body =>
+            let (stack1, opened1, acc1) := walk remaining stack opened hdr acc
+            let (_, _, acc2) := walk remaining stack1 opened1 body acc1
+            (stack, opened, acc2)
+          | _, _ => (stack, opened, acc)
+        else if kind == ``Parser.Command.namespace || kind == ``Parser.Command.section then
+          (stepNamespaceStack source stack stx, opened, acc)
+        else if kind == ``Parser.Command.end then
+          let nextStack := stepNamespaceStack source stack stx
+          let nextOpened := opened.filter fun (d, _) => d ≤ scopeDepth nextStack
+          (nextStack, nextOpened, acc)
+        else if kind == ``Parser.Command.open then
+          (stack, stepOpenNamespaces source stack opened stx, acc)
+        else
+          let acc' :=
+            if kind == ``Parser.Command.macro_rules || kind == ``Parser.Command.elab_rules then
+              match args[4]? with
+              | some optKind =>
+                let optArgs := optKind.getArgs
+                match optArgs[1]?, optArgs[3]? with
+                | some (Syntax.atom _ "kind"), some (Syntax.ident (.original _ startPos _ endPos) _ _ _) =>
+                  let slice := String.Pos.Raw.extract source startPos endPos
+                  if matchesKindSlice stack opened slice then
+                    match replaceLastIdentifierComponent slice oldShort newShort with
+                    | some replacement =>
+                      if replacement != slice then
+                        acc.push { startByte := startPos.byteIdx, endByte := endPos.byteIdx, replacement }
+                      else acc
+                    | none => acc
                   else acc
-                | none => acc
-              else acc
-            | _, _ => acc
-          | none => acc
-        else acc
-      args.foldl (fun current child => walk nsStack child current) acc'
-    | _, acc => acc
-  let (_, edits) := cmds.foldl (init := ([], #[])) fun (nsStack, acc) cmd =>
-    let acc' := walk nsStack cmd acc
-    (stepNamespaceStack source nsStack cmd, acc')
+                | _, _ => acc
+              | none => acc
+            else acc
+          let finalAcc := args.foldl (fun current child => (walk remaining stack opened child current).2.2) acc'
+          (stack, opened, finalAcc)
+      | _ => (stack, opened, acc)
+  let (_, _, edits) := cmds.foldl (init := ([], [], #[])) fun (stack, opened, acc) cmd =>
+    walk 64 stack opened cmd acc
   return edits
 
 /-- Collect cross-file `FileRenamePlan`s for named arguments `(oldLocal := ...)` at all `.ilean`
-    call sites of `(parentMod, parentConst)` using Lean's real `Parser.parseCommand` `Term.app` +
-    `Term.namedArgument` `Syntax` AST. -/
+    call sites and macro-quoted calls of `(parentMod, parentConst)` using Lean's real
+    `Parser.parseCommand` `Term.app` + `Term.namedArgument` `Syntax` AST. -/
 def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     (parentMod parentConst oldLocal newLocal : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
@@ -639,58 +821,81 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     let usages1 := match entry.ilean.references.get? key with | some info => info.usages | none => #[]
     let usages2 := match entry.ilean.references.get? privKey with | some info => info.usages | none => #[]
     let allUsages := usages1 ++ usages2
-    if !allUsages.isEmpty then
-      let source ← IO.FS.readFile entry.sourcePath
-      if (source.splitOn ":=").length > 1 && (source.splitOn oldLocal).length > 1 then
-        let fileMap := FileMap.ofString source
-        let usageRanges := allUsages.map (locationToByteRange fileMap)
-        let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString
-        let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
-        let matchesCallee (fnStx : Syntax) : Bool :=
+    let source ← IO.FS.readFile entry.sourcePath
+    let hasNamedArgText := (source.splitOn ":=").length > 1 && (source.splitOn oldLocal).length > 1
+    let hasQuotedCallCandidate :=
+      hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
+    if (!allUsages.isEmpty && hasNamedArgText) || hasQuotedCallCandidate then
+      let fileMap := FileMap.ofString source
+      let usageRanges := allUsages.map (locationToByteRange fileMap)
+      let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString
+      let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
+      let matchesCallee (inQuot : Bool) (fnStx : Syntax) : Bool :=
+        let matchesUsage :=
           match fnStx.getPos?, fnStx.getTailPos? with
           | some fnStart, some fnEnd =>
             usageRanges.any fun (uStart, uEnd) =>
               fnStart.byteIdx ≤ uStart && uEnd == fnEnd.byteIdx
           | _, _ => false
-        let rec walkApp : Syntax → Array ByteEdit → Array ByteEdit
-          | .node _ kind args, acc =>
-            let accWithArgs :=
-              if kind == ``Parser.Term.app then
-                match args[0]?, args[1]? with
-                | some fn, some argsNode =>
-                  if matchesCallee fn then
-                    argsNode.getArgs.foldl (init := acc) fun current arg =>
-                      if arg.getKind == ``Parser.Term.namedArgument then
-                        match arg.getArgs[1]? with
-                        | some (Syntax.ident (.original _ s _ e) _ _ _) =>
-                          if String.Pos.Raw.extract source s e == oldLocal then
-                            current.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := newLocal }
-                          else current
-                        | _ => current
-                      else current
-                  else acc
-                | _, _ => acc
-              else acc
-            args.foldl (fun current child => walkApp child current) accWithArgs
-          | _, acc => acc
-        let edits := cmds.foldl (fun acc cmd => walkApp cmd acc) #[]
-        if !edits.isEmpty then
-          plans := plans.push { filePath := entry.sourcePath, edits }
+        if matchesUsage then true
+        else if inQuot then
+          match fnStx with
+          | .ident (.original _ s _ e) _ _ _ =>
+            String.Pos.Raw.extract source s e == parentConst
+          | _ => false
+        else false
+      let rec walkApp (inQuot : Bool) : Syntax → Array ByteEdit → Array ByteEdit
+        | .node _ kind args, acc =>
+          let kindStr := kind.toString
+          let nowInQuot :=
+            inQuot || kindStr.endsWith ".quot" || kindStr == "Lean.Parser.Term.doubleQuotedName"
+          let accWithArgs :=
+            if kind == ``Parser.Term.app then
+              match args[0]?, args[1]? with
+              | some fn, some argsNode =>
+                if matchesCallee nowInQuot fn then
+                  argsNode.getArgs.foldl (init := acc) fun current arg =>
+                    if arg.getKind == ``Parser.Term.namedArgument then
+                      match arg.getArgs[1]? with
+                      | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                        if String.Pos.Raw.extract source s e == oldLocal then
+                          current.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := newLocal }
+                        else current
+                      | _ => current
+                    else current
+                else acc
+              | _, _ => acc
+            else acc
+          args.foldl (fun current child => walkApp nowInQuot child current) accWithArgs
+        | _, acc => acc
+      let edits := cmds.foldl (fun acc cmd => walkApp false cmd acc) #[]
+      if !edits.isEmpty then
+        plans := plans.push { filePath := entry.sourcePath, edits }
   return plans
 
-/-- If `targetConst` is a field of a structure in `targetModule`, return its constructor constant name
-    (e.g. `Foo.Bar.mk`) so renaming the field also updates constructor named arguments `Bar.mk (field := ...)`. -/
+/-- If `targetConst` is a field of a structure or class (public or `private`) in `targetModule`,
+    return its constructor constant name (e.g. `Foo.Bar.mk`) so renaming the field also updates
+    constructor named arguments `Bar.mk (field := ...)`. -/
 def structureCtorForField? (targetModule targetConst oldShort : String) : IO (Option String) := do
   match (targetConst.splitOn ".").reverse with
   | last :: revParent =>
     if last != oldShort || revParent.isEmpty then return none
-    let parentName := (String.intercalate "." revParent.reverse).toName
+    let parentStr := String.intercalate "." revParent.reverse
+    let parentName := parentStr.toName
     let env ← loadModuleEnvironmentCached targetModule
-    match Lean.getStructureInfo? env parentName with
+    let resolved? : Option (Name × StructureInfo) :=
+      match Lean.getStructureInfo? env parentName with
+      | some sInfo => some (parentName, sInfo)
+      | none =>
+        let privName := s!"_private.{targetModule}.0.{parentStr}".toName
+        match Lean.getStructureInfo? env privName with
+        | some sInfo => some (privName, sInfo)
+        | none => none
+    match resolved? with
     | none => return none
-    | some sInfo =>
+    | some (resolvedParent, sInfo) =>
       if sInfo.fieldInfo.any (fun f => f.fieldName.toString == oldShort) then
-        match env.find? parentName with
+        match env.find? resolvedParent with
         | some (.inductInfo indVal) =>
           match indVal.ctors with
           | [ctorName] => return some ctorName.toString
@@ -703,6 +908,8 @@ def structureCtorForField? (targetModule targetConst oldShort : String) : IO (Op
 def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
     (targetModule targetConst oldShort newShort : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
+  let ctorOpt ← structureCtorForField? targetModule targetConst oldShort
+  let isStructField := ctorOpt.isSome
   for entry in ileans do
     let mut directLocs : Array Lsp.RefInfo.Location := #[]
     let mut childLocs : Array Lsp.RefInfo.Location := #[]
@@ -731,7 +938,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
           let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
           pure (collectPunnedStructFieldRanges cmds)
         else pure {}
-      let directEdits := collectEditsFromLocations source fileMap directLocs oldShort newShort false punnedRanges
+      let directEdits := collectEditsFromLocations source fileMap directLocs oldShort newShort false punnedRanges isStructField
       let childEdits := collectEditsFromLocations source fileMap childLocs oldShort newShort true
       let nsEdits ←
         if !hasNsCandidate && childLocs.isEmpty && directLocs.isEmpty then pure #[]
@@ -745,7 +952,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       let allEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits ++ kindEdits
       if !allEdits.isEmpty then
         plans := plans.push { filePath := entry.sourcePath, edits := allEdits }
-  if let some ctorConst ← structureCtorForField? targetModule targetConst oldShort then
+  if let some ctorConst := ctorOpt then
     let ctorArgPlans ← collectNamedArgCallPlans ileans targetModule ctorConst oldShort newShort
     plans := plans ++ ctorArgPlans
   return plans
@@ -759,9 +966,13 @@ structure LocalFVarGroup where
   usages : Array (Nat × Nat)
 
 /-- Parse TSV lines emitted by `queryLocalFVarsViaLean` into `Array LocalFVarGroup` restricted to
-    `[declStartLine..declEndLine]`, attaching any in-range `ORPHAN` tactic-copied usages (e.g.
-    `if h :` hypotheses referenced inside `decreasing_by`) to their unique matching `LocalFVarGroup`. -/
-def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat) : Array LocalFVarGroup :=
+    `[declStartLine..declEndLine]` (skipping any lines inside `excludedChildRanges`), attaching any
+    in-range `ORPHAN` tactic-copied usages (e.g. `if h :` hypotheses referenced inside `decreasing_by`)
+    to the nearest preceding `LocalFVarGroup` by exact UTF-8 byte offset (`g.defStart ≤ uStart`). -/
+def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat)
+    (excludedChildRanges : Array (Nat × Nat) := #[]) : Array LocalFVarGroup :=
+  let inExcludedChild (ln : Nat) : Bool :=
+    excludedChildRanges.any fun (cStart, cEnd) => cStart ≤ ln && ln ≤ cEnd
   let (groups, orphans, _) :=
     (output.splitOn "\n").foldl
       (init := ((#[] : Array LocalFVarGroup), (#[] : Array (String × Nat × Nat × Nat)), false))
@@ -770,7 +981,7 @@ def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat) : A
         | ["DEF", name, lineStr, startStr, endStr] =>
           match lineStr.toNat?, startStr.toNat?, endStr.toNat? with
           | some defLine, some defStart, some defEnd =>
-            if declStartLine ≤ defLine && defLine ≤ declEndLine then
+            if declStartLine ≤ defLine && defLine ≤ declEndLine && !inExcludedChild defLine then
               (groups.push { name, defLine, defStart, defEnd, usages := #[] }, orphans, true)
             else
               (groups, orphans, false)
@@ -789,7 +1000,7 @@ def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat) : A
         | ["ORPHAN", name, lineStr, startStr, endStr] =>
           match lineStr.toNat?, startStr.toNat?, endStr.toNat? with
           | some uLine, some uStart, some uEnd =>
-            if declStartLine ≤ uLine && uLine ≤ declEndLine then
+            if declStartLine ≤ uLine && uLine ≤ declEndLine && !inExcludedChild uLine then
               (groups, orphans.push (name, uLine, uStart, uEnd), keepUses)
             else (groups, orphans, keepUses)
           | _, _, _ => (groups, orphans, keepUses)
@@ -801,22 +1012,17 @@ def parseLocalFVarOutput (output : String) (declStartLine declEndLine : Nat) : A
     if matchingIndices.isEmpty then
       acc.push { name := orphanName, defLine := uLine, defStart := uStart, defEnd := uEnd, usages := #[] }
     else
-      let targetIdx? : Option Nat :=
-        match matchingIndices with
-        | [single] => some single
-        | _ =>
-          -- Attach only to the unique nearest preceding binder (`defLine ≤ uLine` with maximal `defLine`).
-          let best := matchingIndices.foldl (init := (none : Option (Nat × Nat))) fun cur idx =>
-            if h : idx < acc.size then
-              let dLine := (acc[idx]'h).defLine
-              if dLine ≤ uLine then
-                match cur with
-                | none => some (idx, dLine)
-                | some (_, bestLine) => if dLine > bestLine then some (idx, dLine) else cur
-              else cur
-            else cur
-          best.map Prod.fst
-      match targetIdx? with
+      -- Attach only to the nearest preceding binder (`defStart ≤ uStart` with maximal `defStart`).
+      let best := matchingIndices.foldl (init := (none : Option (Nat × Nat))) fun cur idx =>
+        if h : idx < acc.size then
+          let dStart := (acc[idx]'h).defStart
+          if dStart ≤ uStart then
+            match cur with
+            | none => some (idx, dStart)
+            | some (_, bestStart) => if dStart > bestStart then some (idx, dStart) else cur
+          else cur
+        else cur
+      match best.map Prod.fst with
       | some idx =>
         if h : idx < acc.size then
           let g := acc[idx]'h
@@ -842,10 +1048,11 @@ initialize localFVarFileCache : IO.Ref (Std.HashMap String String) ← IO.mkRef 
     cached once per `filePath`) for all `FVarId`-grouped local binders inside
     `[declStartLine..declEndLine]` of `filePath`. -/
 def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
-    (declStartLine declEndLine : Nat) : IO (Except String (Array LocalFVarGroup)) := do
+    (declStartLine declEndLine : Nat)
+    (excludedChildRanges : Array (Nat × Nat) := #[]) : IO (Except String (Array LocalFVarGroup)) := do
   let cache ← localFVarFileCache.get
   if let some cachedOutput := cache[filePath]? then
-    return .ok (parseLocalFVarOutput cachedOutput declStartLine declEndLine)
+    return .ok (parseLocalFVarOutput cachedOutput declStartLine declEndLine excludedChildRanges)
   let searchPaths ← discoverLeanSearchPaths
   let searchListLiteral :=
     "[" ++ String.intercalate ", " (searchPaths.map fun p => s!"⟨\"{escapeLeanStringLiteral p.toString}\"⟩") ++ "]"
@@ -909,7 +1116,7 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
   if code != 0 then
     return .error s!"Lean elaboration subprocess failed on `{filePath}`: {stderr.trimAscii.toString}"
   localFVarFileCache.modify fun m => m.insert filePath stdout
-  return .ok (parseLocalFVarOutput stdout declStartLine declEndLine)
+  return .ok (parseLocalFVarOutput stdout declStartLine declEndLine excludedChildRanges)
 
 /-- Filter mode for local binder lookup inside a declaration:
     - `.unique`: require a single matching binder (error on shadowing)
@@ -939,8 +1146,9 @@ def selectLocalGroups (groups : Array LocalFVarGroup) (oldLocal : String)
 /-- Collect `ReferenceSite`s for a local parameter/variable. -/
 def collectLocalReferenceSites (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal : String)
-    (lineFilter : LocalLineFilter) : IO (Except String (Array ReferenceSite)) := do
-  match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine with
+    (lineFilter : LocalLineFilter) (excludedChildRanges : Array (Nat × Nat) := #[]) :
+    IO (Except String (Array ReferenceSite)) := do
+  match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine excludedChildRanges with
   | .error msg => return .error msg
   | .ok groups =>
     match selectLocalGroups groups oldLocal lineFilter filePath with
@@ -1095,9 +1303,9 @@ def hasSignatureParameterInDecl (environment : Environment) (source filePath : S
           match args[1]? with
           | some declBody =>
             if nodeStartsAtDeclLine stx || nodeStartsAtDeclLine declBody then
-              match declBody.getArgs[2]? with
-              | some sigStx => sigContainsSelected sigStx
-              | none => false
+              declBody.getArgs.any fun child =>
+                (child.getKind == ``Parser.Command.declSig || child.getKind == ``Parser.Command.optDeclSig) &&
+                  sigContainsSelected child
             else false
           | none => false
         else if kind == ``Parser.Term.letRecDecl then
@@ -1123,9 +1331,10 @@ def hasSignatureParameterInDecl (environment : Environment) (source filePath : S
     whether any renamed binder is an actual signature parameter of the owning declaration. -/
 def collectLocalRenamePlan (filePath : String) (moduleName : Name)
     (declStartLine declEndLine : Nat) (oldLocal newLocal : String)
-    (lineFilter : LocalLineFilter) (vacatedLocals : Std.HashSet String := {}) :
+    (lineFilter : LocalLineFilter) (vacatedLocals : Std.HashSet String := {})
+    (excludedChildRanges : Array (Nat × Nat) := #[]) :
     IO (Except String (FileRenamePlan × Bool)) := do
-  match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine with
+  match ← queryLocalFVarsViaLean filePath moduleName declStartLine declEndLine excludedChildRanges with
   | .error msg => return .error msg
   | .ok groups =>
     if newLocal != oldLocal && !vacatedLocals.contains newLocal &&
@@ -1142,17 +1351,20 @@ def collectLocalRenamePlan (filePath : String) (moduleName : Name)
           pure (collectPunnedStructFieldRanges cmds)
         else pure {}
       let fvarEdits := selected.foldl (init := #[]) fun outer group =>
-        let withDef := outer.push ({ startByte := group.defStart, endByte := group.defEnd, replacement := newLocal } : ByteEdit)
+        let defRepl :=
+          if punnedRanges.contains (group.defStart, group.defEnd) then s!"{oldLocal} := {newLocal}"
+          else newLocal
+        let withDef := outer.push ({ startByte := group.defStart, endByte := group.defEnd, replacement := defRepl } : ByteEdit)
         group.usages.foldl (init := withDef) fun acc (uStart, uEnd) =>
           let repl :=
             if punnedRanges.contains (uStart, uEnd) then s!"{oldLocal} := {newLocal}"
             else newLocal
           acc.push { startByte := uStart, endByte := uEnd, replacement := repl }
+      let isSigParam ← hasSignatureParameterInDecl env source filePath declStartLine selected
       let extraEdits ←
-        if (source.splitOn "specialize").length > 1 then
+        if isSigParam && (source.splitOn "specialize").length > 1 then
           collectSpecializeAttrEdits env source filePath declStartLine oldLocal newLocal
         else pure #[]
-      let isSigParam ← hasSignatureParameterInDecl env source filePath declStartLine selected
       return .ok ({ filePath, edits := fvarEdits ++ extraEdits }, isSigParam)
 
 /-- Collect `import <oldModule>` byte edits in `source` using Lean's real header parser. -/
@@ -1187,7 +1399,7 @@ def printRenamePreview (plans : Array FileRenamePlan) : IO RenameReport := do
   for plan in merged do
     let source ← IO.FS.readFile plan.filePath
     let fileMap := FileMap.ofString source
-    let sorted := normalizeByteEdits plan.edits
+    let sorted := normalizeByteEdits source plan.edits
     totalEdits := totalEdits + sorted.length
     IO.println s!"--- {plan.filePath} ({sorted.length} edit(s))"
     for edit in sorted do
@@ -1200,15 +1412,15 @@ def printRenamePreview (plans : Array FileRenamePlan) : IO RenameReport := do
     before modifying any file on disk. -/
 def applyRenamePlans (plans : Array FileRenamePlan) : IO (Except String RenameReport) := do
   let merged := mergeFileRenamePlans plans
-  let mut validated : Array (String × List ByteEdit) := #[]
+  let mut validated : Array (String × String × List ByteEdit) := #[]
   for plan in merged do
-    let sorted := normalizeByteEdits plan.edits
+    let source ← IO.FS.readFile plan.filePath
+    let sorted := normalizeByteEdits source plan.edits
     if hasOverlappingEdits sorted then
       return .error s!"Refusing to write any files: overlapping byte edits in `{plan.filePath}`."
-    validated := validated.push (plan.filePath, sorted)
+    validated := validated.push (plan.filePath, source, sorted)
   let mut totalEdits : Nat := 0
-  for (filePath, sorted) in validated do
-    let source ← IO.FS.readFile filePath
+  for (filePath, source, sorted) in validated do
     IO.FS.writeFile filePath (applyByteEdits source sorted)
     totalEdits := totalEdits + sorted.length
   return .ok { filesTouched := validated.size, editsApplied := totalEdits }

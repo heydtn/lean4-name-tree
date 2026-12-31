@@ -1216,6 +1216,7 @@ inductive ResolvedTarget where
   | localBinder (filePath : String) (moduleName : Name) (declStartLine declEndLine : Nat)
       (oldLocal : String) (lineFilter : LocalLineFilter)
       (parentConst? : Option (String × String) := none)
+      (excludedChildRanges : Array (Nat × Nat) := #[])
   | fileModule (oldFilePath : String) (oldModuleName : Name)
 
 /-- Find all workspace modules declaring `declare_syntax_cat <categoryName>` using Lean's real
@@ -1401,7 +1402,7 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
     if hP : parentHits.size = 1 then
       let (src, modStr, parentFull, _, defLine) := parentHits[0]'(by omega)
       let declEntry? := ileans.find? fun e => e.sourcePath == src
-      let (sLine, eLine) :=
+      let (sLine, eLine, excludedChildren) :=
         match declEntry? with
         | some e =>
           let dr? := e.ilean.decls.get? parentFull <|>
@@ -1410,31 +1411,44 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
           | some dr =>
             let rawStart := dr.range.start.line + 1
             let rawEnd := dr.range.end.line + 1
-            -- Trim before the first nested `where` helper so outer-decl local renames do not
-            -- collide with binders inside `parentFull.<whereHelper>`.
-            let trimmedEnd := e.ilean.decls.foldl (init := rawEnd) fun best k childDr =>
+            -- Collect nested child declaration ranges (e.g. `where` helpers / `let rec`s) to
+            -- exclude when scanning outer locals, without truncating `rawEnd`.
+            let excluded := e.ilean.decls.foldl (init := #[]) fun acc k childDr =>
               if isChildOfIleanConstName k modStr parentFull then
-                let childStart := childDr.range.start.line + 1
-                if childStart > rawStart && childStart - 1 < best then childStart - 1 else best
-              else best
-            (rawStart, trimmedEnd)
+                let cStart := childDr.range.start.line + 1
+                let cEnd := childDr.range.end.line + 1
+                if (cStart, cEnd) != (rawStart, rawEnd) then
+                  acc.push (cStart, cEnd)
+                else acc
+              else acc
+            (rawStart, rawEnd, excluded)
           | none =>
             -- Fallback when `ilean.decls` omits a declaration (e.g. `@[expose]` in `module` files):
-            -- bound the declaration from `defLine` to the line before the next declaration in `e`.
+            -- bound the declaration from `defLine` to the line before the next non-child declaration in `e`.
             let nextFromRefs := e.ilean.references.foldl (init := 100000) fun best ident refInfo =>
               match ident, refInfo.definition? with
-              | .const m _, some defLoc =>
-                if m == modStr then
+              | .const m c, some defLoc =>
+                if m == modStr && !isChildOfIleanConstName c modStr parentFull then
                   let ln := defLoc.startPosLine + 1
                   if ln > defLine && ln - 1 < best then ln - 1 else best
                 else best
               | _, _ => best
-            let nextFromDecls := e.ilean.decls.foldl (init := nextFromRefs) fun best _ dr =>
-              let ln := dr.range.start.line + 1
-              if ln > defLine && ln - 1 < best then ln - 1 else best
-            (defLine, nextFromDecls)
-        | none => (defLine, 100000)
-      return .ok (.localBinder src modStr.toName sLine eLine localName target.lineHint (some (modStr, parentFull)))
+            let nextFromDecls := e.ilean.decls.foldl (init := nextFromRefs) fun best k dr =>
+              if !isChildOfIleanConstName k modStr parentFull then
+                let ln := dr.range.start.line + 1
+                if ln > defLine && ln - 1 < best then ln - 1 else best
+              else best
+            let excluded := e.ilean.decls.foldl (init := #[]) fun acc k childDr =>
+              if isChildOfIleanConstName k modStr parentFull then
+                let cStart := childDr.range.start.line + 1
+                let cEnd := childDr.range.end.line + 1
+                if cStart ≥ defLine && cEnd ≤ nextFromDecls && (cStart, cEnd) != (defLine, nextFromDecls) then
+                  acc.push (cStart, cEnd)
+                else acc
+              else acc
+            (defLine, nextFromDecls, excluded)
+        | none => (defLine, 100000, #[])
+      return .ok (.localBinder src modStr.toName sLine eLine localName target.lineHint (some (modStr, parentFull)) excludedChildren)
     else if parentHits.size > 1 then
       let listing := String.intercalate "\n  " (parentHits.toList.map fun (src, _, full, _, ln) =>
         s!"{full} ({src}:{ln}) -> use `{src}:{full}#{localName}`")
@@ -1615,8 +1629,8 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
       else
         IO.println s!"[{tag}] {site.filePath}:{site.line}:{site.column}: `{site.text}`"
     return 0
-  | .ok (.localBinder filePath modName sLine eLine oldLocal lineFilter _) =>
-    match ← collectLocalReferenceSites filePath modName sLine eLine oldLocal lineFilter with
+  | .ok (.localBinder filePath modName sLine eLine oldLocal lineFilter _ excludedChildren) =>
+    match ← collectLocalReferenceSites filePath modName sLine eLine oldLocal lineFilter excludedChildren with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok sites =>
       for site in sites do
@@ -1648,10 +1662,10 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
     return .ok (plans, none)
-  | .localBinder filePath modName sLine eLine oldLocal lineFilter parentConst? =>
+  | .localBinder filePath modName sLine eLine oldLocal lineFilter parentConst? excludedChildren =>
     let scopeKey := s!"{filePath}:{sLine}:{eLine}"
     let vacatedLocals := vacatedLocalsMap.getD scopeKey {}
-    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter vacatedLocals with
+    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter vacatedLocals excludedChildren with
     | .error msg => return .error msg
     | .ok (plan, isSigParam) =>
       let callerPlans ←
@@ -1787,7 +1801,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
         claimedGlobals := claimedGlobals.insert newFull rawTarget
         if newFull != fullConst then
           vacatedGlobals := vacatedGlobals.insert s!"{modStr}:{fullConst}"
-      | .localBinder filePath _ sLine eLine oldLocal lineFilter _ =>
+      | .localBinder filePath _ sLine eLine oldLocal lineFilter _ _ =>
         let scopeKey := s!"{filePath}:{sLine}:{eLine}"
         let claimKey := s!"{scopeKey}:{newName}"
         if let some (prevTarget, prevOldLocal, prevLineFilter) := claimedLocals[claimKey]? then
