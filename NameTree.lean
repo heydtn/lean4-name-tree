@@ -1789,6 +1789,7 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   let mut claimedGlobals : Std.HashMap String String := {}
   let mut claimedLocals : Std.HashMap String (String × String × LocalLineFilter) := {}
   let mut claimedFiles : Std.HashMap String String := {}
+  let mut seenSourceFiles : Std.HashSet String := {}
   for (rawTarget, newName) in pairs do
     if !isValidLeanIdentifier newName then
       IO.eprintln s!"[name-tree] Error: Invalid Lean identifier `{newName}`."
@@ -1829,6 +1830,10 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
           let existing := vacatedLocalsMap.getD scopeKey {}
           vacatedLocalsMap := vacatedLocalsMap.insert scopeKey (existing.insert oldLocal)
       | .fileModule oldFilePath _ =>
+        if seenSourceFiles.contains oldFilePath then
+          IO.eprintln s!"[name-tree] Error: Batch collision: duplicate rename of source file `{oldFilePath}`."
+          return 1
+        seenSourceFiles := seenSourceFiles.insert oldFilePath
         let newFilePath := String.intercalate "/" ((oldFilePath.splitOn "/").dropLast ++ [newName ++ ".lean"])
         if let some prevTarget := claimedFiles[newFilePath]? then
           IO.eprintln s!"[name-tree] Error: Batch collision: both `{prevTarget}` and `{rawTarget}` rename to file `{newFilePath}`."

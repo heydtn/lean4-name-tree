@@ -937,7 +937,16 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
   let ctorOpt ← structureCtorForField? targetModule targetConst oldShort
   let isStructField := ctorOpt.isSome
   let targetPartsLen := (targetConst.splitOn ".").length
+  let isPrivateTarget : Bool :=
+    match ileans.find? fun e => e.ilean.module.toString == targetModule with
+    | none => false
+    | some e =>
+      let hasPriv := (e.ilean.references.get? (.const targetModule s!"_private.{targetModule}.0.{targetConst}")).bind (·.definition?) |>.isSome
+      let hasPub := (e.ilean.references.get? (.const targetModule targetConst)).bind (·.definition?) |>.isSome
+      hasPriv && !hasPub
   for entry in ileans do
+    if isPrivateTarget && entry.ilean.module.toString != targetModule then
+      continue
     let mut directLocs : Array Lsp.RefInfo.Location := #[]
     let mut childLocs : Array (Lsp.RefInfo.Location × Nat) := #[]
     for (ident, refInfo) in entry.ilean.references do
@@ -946,7 +955,8 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
         if modName == targetModule && matchesIleanConstName constName targetModule targetConst then
           if let some defLoc := refInfo.definition? then directLocs := directLocs.push defLoc
           directLocs := directLocs ++ refInfo.usages
-        else if isChildOfIleanConstName constName modName targetConst then
+        else if isChildOfIleanConstName constName modName targetConst &&
+            (modName == targetModule || !constName.startsWith s!"_private.{modName}.0.") then
           let privPrefix := s!"_private.{modName}.0."
           let userChild :=
             if constName.startsWith privPrefix then (constName.drop privPrefix.length).toString
