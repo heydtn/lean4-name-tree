@@ -809,7 +809,7 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
     name quotations ``` ``... ``` matching `targetConst` or `targetConst.<child>` via cached AST. -/
 def collectSyntaxQuotationEdits (environment : Environment) (source filePath targetConst : String)
     (oldShort newShort : String) : IO (Array ByteEdit) := do
-  if !source.contains '`' || (source.splitOn targetConst).length ≤ 1 then
+  if !targetConst.contains '.' || !source.contains '`' || (source.splitOn targetConst).length ≤ 1 then
     return #[]
   let cmds ← parseFileCommandsCached environment source filePath
   let rec walkQuoted (inQuot : Bool) (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
@@ -906,9 +906,13 @@ def effectiveGlobalName (batchGlobals : Array (Bool × String × String × Strin
   let parts := userConst.splitOn "."
   let updated :=
     batchGlobals.foldl (init := parts) fun curParts (rPriv, rMod, rFull, rNewShort) =>
-      let matchesName := userConst == rFull || userConst.startsWith (rFull ++ ".")
-      let matchesVis := if rPriv then cMod == rMod && cPriv else cMod == rMod || !cPriv
-      if matchesName && matchesVis then
+      let isExact := userConst == rFull
+      let isChild := userConst.startsWith (rFull ++ ".")
+      let matchesVis :=
+        if isExact then cMod == rMod && cPriv == rPriv
+        else if rPriv then cMod == rMod && cPriv
+        else cMod == rMod || !cPriv
+      if (isExact || isChild) && matchesVis then
         let rParts := rFull.splitOn "."
         if rParts.length > 0 && rParts.length ≤ curParts.length then
           curParts.set (rParts.length - 1) rNewShort
@@ -1066,8 +1070,9 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     let allUsages := usages1 ++ usages2
     let source ← IO.FS.readFile entry.sourcePath
     let hasNamedArgText := (source.splitOn ":=").length > 1 && (source.splitOn oldLocal).length > 1
+    let allowQuotedMatch := parentConst.contains '.' || entry.ilean.module.toString == parentMod
     let hasQuotedCallCandidate :=
-      hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
+      allowQuotedMatch && hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
     if (!allUsages.isEmpty && hasNamedArgText) || hasQuotedCallCandidate then
       let fileMap := FileMap.ofString source
       let usageRanges := allUsages.map (locationToByteRange fileMap)
@@ -1092,7 +1097,7 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
               fnStart.byteIdx ≤ uStart && uEnd == fnEnd.byteIdx
           | _, _ => false
         if matchesUsage then true
-        else if inQuot then
+        else if inQuot && allowQuotedMatch then
           match coreFn with
           | .ident (.original _ s _ e) _ _ _ =>
             String.Pos.Raw.extract source s e == parentConst
