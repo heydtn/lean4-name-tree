@@ -394,17 +394,20 @@ def parseFileHeader (source filePath : String) : IO Syntax := do
 def parseLeanTermSyntax (environment : Environment) (input : String) : Option Syntax :=
   (Parser.runParserCategory environment `term input).toOption
 
-/-- Return `true` iff `candidate` parses as a non-keyword single-component Lean identifier AST node. -/
+/-- Return `true` iff `candidate` parses as a non-keyword single-component Lean identifier AST node
+    with no leading/trailing whitespace or comments and a non-empty component name. -/
 def isValidLeanIdentifier (environment : Environment) (candidate : String) : Bool :=
   match parseLeanTermSyntax environment candidate with
-  | some (.ident _ _ (.str .anonymous _) _) => true
+  | some (.ident (.original leading _ trailing _) _ (.str .anonymous component) _) =>
+    leading.isEmpty && trailing.isEmpty && !component.isEmpty
   | _ => false
 
-/-- Return `true` iff `slice` parses as a Lean identifier AST node (single or dotted), rejecting
-    compound `.ilean` spans containing whitespace, parens, operators, etc. -/
+/-- Return `true` iff `slice` parses as a Lean identifier AST node (single or dotted) with no
+    leading/trailing whitespace or comments, rejecting compound `.ilean` spans. -/
 def isDottedIdentifierSlice (environment : Environment) (slice : String) : Bool :=
   match parseLeanTermSyntax environment slice with
-  | some (.ident _ _ _ _) => true
+  | some (.ident (.original leading _ trailing _) _ _ _) =>
+    leading.isEmpty && trailing.isEmpty
   | _ => false
 
 /-- Parse all top-level commands in `source` using Lean's real `Parser.parseHeader` and
