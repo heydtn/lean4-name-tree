@@ -1652,22 +1652,72 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
     let plans ← collectModuleImportPlans ws.modules oldModName.toString newModName
     return .ok (plans, some (oldFilePath, newFilePath))
 
-/-- Parse space-separated `<target> <new_name>` batch entries delimited by `,` or newline
-    (ignoring blank entries and `#` comment lines). -/
+/-- Split `line` on top-level `,` separators (ignoring commas inside `{...}` brace groups),
+    returning `.error` on unbalanced braces. -/
+private def splitTopLevelBatchEntries (line : String) : Except String (List String) := do
+  let mut entries : Array String := #[]
+  let mut current : String := ""
+  let mut depth : Nat := 0
+  for ch in line.toList do
+    if ch == '{' then
+      depth := depth + 1
+      current := current.push ch
+    else if ch == '}' then
+      if depth == 0 then
+        throw s!"Unbalanced `}` in batch line: `{line}`"
+      depth := depth - 1
+      current := current.push ch
+    else if ch == ',' && depth == 0 then
+      entries := entries.push current
+      current := ""
+    else
+      current := current.push ch
+  if depth != 0 then
+    throw s!"Unbalanced `\{` in batch line: `{line}`"
+  entries := entries.push current
+  return entries.toList
+
+/-- Expand a single batch entry, supporting both `<target> <new_name>` and brace shorthand
+    `<prefix>{a, b, c} {a', b', c'}` (for both `.` globals and `#` locals). -/
+private def expandBatchEntry (entry : String) : Except String (Array (String × String)) := do
+  if !entry.contains '{' && !entry.contains '}' then
+    let parts := ((entry.splitOn " ").flatMap fun s => s.splitOn "\t").filter (!·.isEmpty)
+    match parts with
+    | [target, newName] => return #[(target, newName)]
+    | _ => throw s!"Invalid batch entry (expected `<target> <new_name>`): `{entry}`"
+  else
+    match entry.splitOn "{" with
+    | [prefixPart, firstRest, secondRest] =>
+      match firstRest.splitOn "}", secondRest.splitOn "}" with
+      | [oldCsv, middle], [newCsv, trailing] =>
+        if !middle.trimAscii.toString.isEmpty || !trailing.trimAscii.toString.isEmpty then
+          throw s!"Invalid brace-shorthand batch entry: `{entry}`"
+        let olds := (oldCsv.splitOn ",").map (fun s => s.trimAscii.toString)
+        let news := (newCsv.splitOn ",").map (fun s => s.trimAscii.toString)
+        if olds.isEmpty || olds.any (·.isEmpty) || news.any (·.isEmpty) then
+          throw s!"Empty item in brace-shorthand batch entry: `{entry}`"
+        if olds.length != news.length then
+          throw s!"Mismatched item counts ({olds.length} vs {news.length}) in brace-shorthand batch entry: `{entry}`"
+        let pref := prefixPart.trimAscii.toString
+        return (olds.zip news).toArray.map fun (oldItem, newItem) => (pref ++ oldItem, newItem)
+      | _, _ => throw s!"Invalid brace-shorthand batch entry: `{entry}`"
+    | _ => throw s!"Invalid brace-shorthand batch entry (expected `<prefix>\{a, b} \{a', b'}`): `{entry}`"
+
+/-- Parse space-separated `<target> <new_name>` or `<prefix>{a, b} {a', b'}` batch entries
+    delimited by top-level `,` or newline (ignoring blank entries and `#` comment lines). -/
 def parseBatchRenameLines (text : String) : Except String (Array (String × String)) :=
   (text.splitOn "\n").foldl (init := .ok #[]) fun acc rawLine => do
     let lineTrimmed := rawLine.trimAscii.toString
     if lineTrimmed.isEmpty || lineTrimmed.startsWith "#" then
       acc
     else
-      (lineTrimmed.splitOn ",").foldl (init := acc) fun innerAcc rawEntry => do
+      let rawEntries ← splitTopLevelBatchEntries lineTrimmed
+      rawEntries.foldl (init := acc) fun innerAcc rawEntry => do
         let pairs ← innerAcc
         let entry := rawEntry.trimAscii.toString
         if entry.isEmpty then return pairs
-        let parts := ((entry.splitOn " ").flatMap fun s => s.splitOn "\t").filter (!·.isEmpty)
-        match parts with
-        | [target, newName] => return pairs.push (target, newName)
-        | _ => .error s!"Invalid batch entry (expected `<target> <new_name>`): `{entry}`"
+        let expanded ← expandBatchEntry entry
+        return pairs ++ expanded
 
 /-- Directory storing the transactional pre-rename snapshot (`.lean` + `.ilean`) for `name-tree undo`. -/
 def undoSnapshotDir : String := ".lake/name-tree-undo"
