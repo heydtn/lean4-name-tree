@@ -408,6 +408,10 @@ def isDottedIdentifierSlice (environment : Environment) (slice : String) : Bool 
   match parseLeanTermSyntax environment slice with
   | some (.ident (.original leading _ trailing _) _ _ _) =>
     leading.isEmpty && trailing.isEmpty
+  | some (.node _ `Lean.Parser.Term.dotIdent
+      #[.atom (.original dotLeading _ dotTrailing _) ".",
+        .ident (.original idLeading _ idTrailing _) _ _ _]) =>
+    dotLeading.isEmpty && dotTrailing.isEmpty && idLeading.isEmpty && idTrailing.isEmpty
   | _ => false
 
 /-- Parse all top-level commands in `source` using Lean's real `Parser.parseHeader` and
