@@ -88,6 +88,10 @@ echo 'MyLib.Foo FooFull, MyLib.Bar BarFull' | \
 # Or newline-separated (e.g. from a file or stdin):
 printf 'MyLib.Foo FooFull\nMyLib.Bar BarFull\n' | \
   lake exe name-tree rename --dry-run --batch -
+
+# Also supports shorthand for renaming multiple things on the same path
+printf 'MyLib.{Foo, Bar} {FooFull, BarFull}' | \
+  lake exe name-tree rename --dry-run --batch -
 ```
 
 ---
