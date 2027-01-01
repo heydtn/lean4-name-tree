@@ -1434,6 +1434,7 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     "    | .const _ _ => pure ()\n" ++
     "  let recoveredBindersRef ← IO.mkRef ({} : Std.HashMap FVarId (Nat × Nat × Nat × String))\n" ++
     "  let fvarUsesRef ← IO.mkRef ({} : Std.HashMap FVarId (Std.HashSet (Nat × Nat)))\n" ++
+    "  let tacticBindersRef ← IO.mkRef ({} : Std.HashMap (Nat × Nat) (Nat × String))\n" ++
     "  for tree in st.commandState.infoState.trees do\n" ++
     "    tree.visitM' (postNode := fun _ info _ => do\n" ++
     "      match info with\n" ++
@@ -1456,10 +1457,27 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     "                        let cur := m.getD fid {}\n" ++
     "                        m.insert fid (cur.insert (s, e))\n" ++
     "        | _ => pure ()\n" ++
+    "      | .ofTacticInfo ti =>\n" ++
+    "        if ti.stx.getKind == ``Lean.Parser.Tactic.injection then\n" ++
+    "          if let some withNode := ti.stx.getArgs[2]? then\n" ++
+    "            if let some idList := withNode.getArgs[1]? then\n" ++
+    "              for idStx in idList.getArgs do\n" ++
+    "                if idStx.isIdent then\n" ++
+    "                  if let some sp := idStx.getPos? (canonicalOnly := true) then\n" ++
+    "                    if let some ep := idStx.getTailPos? (canonicalOnly := true) then\n" ++
+    "                      let s := sp.byteIdx; let e := ep.byteIdx\n" ++
+    "                      if s < e && e ≤ source.utf8ByteSize && !emittedDefs.contains (s, e) then\n" ++
+    "                        let txt := String.Pos.Raw.extract source ⟨s⟩ ⟨e⟩\n" ++
+    "                        if txt != \"_\" then\n" ++
+    "                          let ln := (fileMap.toPosition sp).line\n" ++
+    "                          tacticBindersRef.modify fun m => m.insert (s, e) (ln, txt)\n" ++
     "      | _ => pure ())\n" ++
     "  let recoveredBinders ← recoveredBindersRef.get\n" ++
     "  let fvarUses ← fvarUsesRef.get\n" ++
+    "  let tacticBinders ← tacticBindersRef.get\n" ++
     "  let mut recoveredUseSpans : Std.HashSet (Nat × Nat) := {}\n" ++
+    "  for ((ds, de), (dLine, name)) in tacticBinders do\n" ++
+    "    IO.println s!\"DEF\\t{name}\\t{dLine}\\t{ds}\\t{de}\"\n" ++
     "  for (fid, (dLine, ds, de, name)) in recoveredBinders do\n" ++
     "    IO.println s!\"DEF\\t{name}\\t{dLine}\\t{ds}\\t{de}\"\n" ++
     "    for (us, ue) in fvarUses.getD fid {} do\n" ++
