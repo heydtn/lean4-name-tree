@@ -1073,14 +1073,58 @@ def collectKindAttrEditsInSource (environment : Environment) (source filePath ta
     walk 64 false stack opened cmd acc
   return edits
 
+/-- Return `true` iff `expr` has a leading `forallE` binder named `binderName`
+    (unfolding reducible `abbrev` type aliases up to `unfoldFuel` steps). -/
+private def exprHasForallBinder (env : Environment) (unfoldFuel : Nat) (expr : Expr) (binderName : String) : Bool :=
+  let rec go (fuel : Nat) (e : Expr) : Bool :=
+    match fuel, e with
+    | 0, _ => false
+    | remaining + 1, .forallE name _ body _ =>
+      if name.toString == binderName then true
+      else go remaining body
+    | remaining + 1, .letE _ _ _ body _ => go remaining body
+    | remaining + 1, .mdata _ inner => go remaining inner
+    | remaining + 1, other =>
+      match other.getAppFn with
+      | .const declName _ =>
+        match env.find? declName with
+        | some (.defnInfo info) =>
+          if info.hints == .abbrev then
+            go remaining (info.value.beta other.getAppArgs)
+          else false
+        | _ => false
+      | _ => false
+  go unfoldFuel expr
+
+/-- Return all non-internal constants in `env` (including `private` declarations belonging to
+    `entryMod`) whose final name segment equals `shortMethod` and whose type has a `forallE`
+    binder named `binderName`. -/
+private def findQuotedMethodCandidates (env : Environment) (entryMod shortMethod binderName : String) : Array String :=
+  let privPrefix := s!"_private.{entryMod}.0."
+  env.constants.fold (init := #[]) fun acc constName constInfo =>
+    let userName? : Option Name :=
+      if constName.toString.startsWith privPrefix then
+        match Lean.privateToUserName? constName with
+        | some u => if u.isInternalDetail then none else some u
+        | none => none
+      else if constName.isInternalDetail then none
+      else some constName
+    match userName? with
+    | some (.str parent lastSeg) =>
+      if parent != .anonymous && lastSeg == shortMethod && exprHasForallBinder env 64 constInfo.type binderName then
+        acc.push constName.toString
+      else acc
+    | _ => acc
+
 /-- Collect cross-file `FileRenamePlan`s for named arguments `(oldLocal := ...)` at all `.ilean`
-    call sites and macro-quoted calls of `(parentMod, parentConst)` using Lean's real
-    `Parser.parseCommand` `Term.app` + `Term.namedArgument` `Syntax` AST. -/
+    call sites and macro-quoted calls (including dot-projection calls) of `(parentMod, parentConst)`
+    using Lean's real `Parser.parseCommand` `Term.app` + `Term.namedArgument` `Syntax` AST. -/
 def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     (parentMod parentConst oldLocal newLocal : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
   let key : Lsp.RefIdent := .const parentMod parentConst
   let privKey : Lsp.RefIdent := .const parentMod s!"_private.{parentMod}.0.{parentConst}"
+  let shortMethod := (parentConst.splitOn ".").getLastD parentConst
   let isPrivateParent : Bool :=
     parentConst.startsWith s!"_private.{parentMod}.0." ||
     match ileans.find? fun e => e.ilean.module.toString == parentMod with
@@ -1100,10 +1144,19 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     let allowQuotedMatch := parentConst.contains '.' || entry.ilean.module.toString == parentMod
     let hasQuotedCallCandidate :=
       allowQuotedMatch && hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
-    if (!allUsages.isEmpty && hasNamedArgText) || hasQuotedCallCandidate then
+    let hasQuotedProjCandidate :=
+      parentConst.contains '.' && !isPrivateParent && hasNamedArgText && source.contains '`' &&
+        source.contains '.' && (source.splitOn shortMethod).length > 1
+    if (!allUsages.isEmpty && hasNamedArgText) || hasQuotedCallCandidate || hasQuotedProjCandidate then
       let fileMap := FileMap.ofString source
       let usageRanges := allUsages.map (locationToByteRange fileMap)
       let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString
+      let quotedProjCandidates :=
+        if hasQuotedProjCandidate then
+          findQuotedMethodCandidates entryEnv entry.ilean.module.toString shortMethod oldLocal
+        else #[]
+      let uniqueQuotedProj := quotedProjCandidates == #[parentConst]
+      let ambiguousQuotedProj := quotedProjCandidates.size > 1 && quotedProjCandidates.contains parentConst
       let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
       let rec unwrapCallee (fuel : Nat) (stx : Syntax) : Syntax :=
         match fuel with
@@ -1115,6 +1168,25 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
           else if k == ``Parser.Term.explicit then
             unwrapCallee remaining (stx.getArgs[1]?.getD stx)
           else stx
+      let isQuotedProjSyntax (coreFn : Syntax) : Bool :=
+        match coreFn with
+        | .ident _ _ val _ =>
+          let clean := val.eraseMacroScopes
+          match clean with
+          | .str parent lastSeg =>
+            parent != .anonymous && lastSeg == shortMethod &&
+              (clean.toString == parentConst || !(entryEnv.contains clean))
+          | _ => false
+        | .node _ kind projArgs =>
+          if kind == ``Parser.Term.proj then
+            match projArgs[2]? with
+            | some (Syntax.ident _ _ val _) =>
+              match val.eraseMacroScopes with
+              | .str _ lastSeg => lastSeg == shortMethod
+              | _ => false
+            | _ => false
+          else false
+        | _ => false
       let matchesCallee (inQuot : Bool) (fnStx : Syntax) : Bool :=
         let coreFn := unwrapCallee 8 fnStx
         let matchesUsage :=
@@ -1125,12 +1197,14 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
           | _, _ => false
         if matchesUsage then true
         else if inQuot && allowQuotedMatch then
-          match coreFn with
-          | .ident (.original _ s _ e) _ _ _ =>
-            String.Pos.Raw.extract source s e == parentConst
-          | _ => false
+          let exactQuotedIdent :=
+            match coreFn with
+            | .ident (.original _ s _ e) _ _ _ =>
+              String.Pos.Raw.extract source s e == parentConst
+            | _ => false
+          exactQuotedIdent || (uniqueQuotedProj && isQuotedProjSyntax coreFn)
         else false
-      let rec walkApp (inQuot : Bool) (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+      let rec walkApp (inQuot : Bool) (stx : Syntax) (acc : Array ByteEdit × Array Nat) : Array ByteEdit × Array Nat :=
         match stx with
         | .node _ kind args =>
           if kind == ``Parser.Term.dynamicQuot then
@@ -1146,7 +1220,7 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
                 match args[0]?, args[1]? with
                 | some fn, some argsNode =>
                   if matchesCallee nowInQuot fn then
-                    argsNode.getArgs.foldl (init := acc) fun current arg =>
+                    let edits' := argsNode.getArgs.foldl (init := acc.1) fun current arg =>
                       if arg.getKind == ``Parser.Term.namedArgument then
                         match arg.getArgs[1]? with
                         | some (Syntax.ident (.original _ s _ e) _ _ _) =>
@@ -1155,6 +1229,18 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
                           else current
                         | _ => current
                       else current
+                    (edits', acc.2)
+                  else if nowInQuot && ambiguousQuotedProj && isQuotedProjSyntax (unwrapCallee 8 fn) then
+                    let warns' := argsNode.getArgs.foldl (init := acc.2) fun current arg =>
+                      if arg.getKind == ``Parser.Term.namedArgument then
+                        match arg.getArgs[1]? with
+                        | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                          if String.Pos.Raw.extract source s e == oldLocal then
+                            current.push (fileMap.toPosition s).line
+                          else current
+                        | _ => current
+                      else current
+                    (acc.1, warns')
                   else acc
                 | _, _ => acc
               else acc
@@ -1166,7 +1252,9 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
           simp_wf; omega
         · have := Array.sizeOf_lt_of_mem ‹_›
           simp_wf; omega
-      let edits := cmds.foldl (fun acc cmd => walkApp false cmd acc) #[]
+      let (edits, ambiguousLines) := cmds.foldl (fun acc cmd => walkApp false cmd acc) (#[], #[])
+      for line in ambiguousLines do
+        IO.eprintln s!"[name-tree] Warning: ambiguous macro-quoted `.{shortMethod} ({oldLocal} := ...)` at {entry.sourcePath}:{line} (candidates: {String.intercalate ", " quotedProjCandidates.toList}); skipped."
       if !edits.isEmpty then
         plans := plans.push { filePath := entry.sourcePath, edits }
   return plans
