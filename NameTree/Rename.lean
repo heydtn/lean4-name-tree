@@ -1422,6 +1422,50 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     "  let cmdState := { Elab.Command.mkState env messages opts with infoState := { enabled := true } }\n" ++
     "  let st ← Elab.IO.processCommands inputCtx parserState cmdState\n" ++
     "  let refs := Server.findModuleRefs fileMap st.commandState.infoState.trees.toArray (localVars := true)\n" ++
+    "  let mut emittedDefs : Std.HashSet (Nat × Nat) := {}\n" ++
+    "  for (ident, info) in refs do\n" ++
+    "    match ident with\n" ++
+    "    | .fvar _ _ =>\n" ++
+    "      if let some d := info.definition then\n" ++
+    "        let ds := (fileMap.lspPosToUtf8Pos d.range.start).byteIdx\n" ++
+    "        let de := (fileMap.lspPosToUtf8Pos d.range.end).byteIdx\n" ++
+    "        if ds < de && de ≤ source.utf8ByteSize then\n" ++
+    "          emittedDefs := emittedDefs.insert (ds, de)\n" ++
+    "    | .const _ _ => pure ()\n" ++
+    "  let recoveredBindersRef ← IO.mkRef ({} : Std.HashMap FVarId (Nat × Nat × Nat × String))\n" ++
+    "  let fvarUsesRef ← IO.mkRef ({} : Std.HashMap FVarId (Std.HashSet (Nat × Nat)))\n" ++
+    "  for tree in st.commandState.infoState.trees do\n" ++
+    "    tree.visitM' (postNode := fun _ info _ => do\n" ++
+    "      match info with\n" ++
+    "      | .ofTermInfo ti =>\n" ++
+    "        match ti.expr with\n" ++
+    "        | .fvar fid =>\n" ++
+    "          if ti.stx.isIdent then\n" ++
+    "            if let some sp := ti.stx.getPos? (canonicalOnly := true) then\n" ++
+    "              if let some ep := ti.stx.getTailPos? (canonicalOnly := true) then\n" ++
+    "                let s := sp.byteIdx; let e := ep.byteIdx\n" ++
+    "                if s < e && e ≤ source.utf8ByteSize then\n" ++
+    "                  let txt := String.Pos.Raw.extract source ⟨s⟩ ⟨e⟩\n" ++
+    "                  if txt != \"_\" then\n" ++
+    "                    if ti.isBinder then\n" ++
+    "                      if !emittedDefs.contains (s, e) then\n" ++
+    "                        let ln := (fileMap.toPosition sp).line\n" ++
+    "                        recoveredBindersRef.modify fun m => m.insert fid (ln, s, e, txt)\n" ++
+    "                    else\n" ++
+    "                      fvarUsesRef.modify fun m =>\n" ++
+    "                        let cur := m.getD fid {}\n" ++
+    "                        m.insert fid (cur.insert (s, e))\n" ++
+    "        | _ => pure ()\n" ++
+    "      | _ => pure ())\n" ++
+    "  let recoveredBinders ← recoveredBindersRef.get\n" ++
+    "  let fvarUses ← fvarUsesRef.get\n" ++
+    "  let mut recoveredUseSpans : Std.HashSet (Nat × Nat) := {}\n" ++
+    "  for (fid, (dLine, ds, de, name)) in recoveredBinders do\n" ++
+    "    IO.println s!\"DEF\\t{name}\\t{dLine}\\t{ds}\\t{de}\"\n" ++
+    "    for (us, ue) in fvarUses.getD fid {} do\n" ++
+    "      if (us, ue) != (ds, de) && String.Pos.Raw.extract source ⟨us⟩ ⟨ue⟩ == name then\n" ++
+    "        recoveredUseSpans := recoveredUseSpans.insert (us, ue)\n" ++
+    "        IO.println s!\"USE\\t{us}\\t{ue}\"\n" ++
     "  for (ident, info) in refs do\n" ++
     "    match ident with\n" ++
     "    | .fvar _ _ =>\n" ++
@@ -1435,7 +1479,7 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     "          for u in info.usages do\n" ++
     "            let us := (fileMap.lspPosToUtf8Pos u.range.start).byteIdx\n" ++
     "            let ue := (fileMap.lspPosToUtf8Pos u.range.end).byteIdx\n" ++
-    "            if us < ue && ue ≤ source.utf8ByteSize then\n" ++
+    "            if us < ue && ue ≤ source.utf8ByteSize && !recoveredUseSpans.contains (us, ue) then\n" ++
     "              let uText := String.Pos.Raw.extract source ⟨us⟩ ⟨ue⟩\n" ++
     "              if uText == name then\n" ++
     "                IO.println s!\"USE\\t{us}\\t{ue}\"\n" ++
@@ -1447,7 +1491,7 @@ def queryLocalFVarsViaLean (filePath : String) (moduleName : Name)
     "          let uLine := u.range.start.line + 1\n" ++
     "          let us := (fileMap.lspPosToUtf8Pos u.range.start).byteIdx\n" ++
     "          let ue := (fileMap.lspPosToUtf8Pos u.range.end).byteIdx\n" ++
-    "          if us < ue && ue ≤ source.utf8ByteSize then\n" ++
+    "          if us < ue && ue ≤ source.utf8ByteSize && !recoveredUseSpans.contains (us, ue) then\n" ++
     "            let uName := String.Pos.Raw.extract source ⟨us⟩ ⟨ue⟩\n" ++
     "            IO.println s!\"ORPHAN\\t{uName}\\t{uLine}\\t{us}\\t{ue}\"\n" ++
     "    | .const _ _ => pure ()\n" ++
