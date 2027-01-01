@@ -1116,6 +1116,132 @@ private def findQuotedMethodCandidates (env : Environment) (entryMod shortMethod
       else acc
     | _ => acc
 
+/-- One `Term.namedArgument` `(argName := ...)` inside a `Term.app` node, extracted once per file
+    from Lean's real `Parser.parseCommand` AST so batch local renames do O(1) lookups per file. -/
+structure NamedArgAppSite where
+  inQuot : Bool
+  fnStart? : Option Nat
+  fnEnd? : Option Nat
+  fnIdentText? : Option String
+  projIdentName? : Option Name
+  projMethod? : Option String
+  argStartByte : Nat
+  argEndByte : Nat
+  argLine : Nat
+
+/-- Per-process cache of raw file sources keyed by `filePath` so `--batch` pre-filters never
+    re-read the same file from disk. -/
+private initialize fileSourceCache : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
+
+private def readFileCached (filePath : String) : IO String := do
+  let cached ← fileSourceCache.get
+  match cached[filePath]? with
+  | some src => return src
+  | none =>
+    let src ← IO.FS.readFile filePath
+    fileSourceCache.modify fun m => m.insert filePath src
+    return src
+
+/-- Per-process cache of `NamedArgAppSite`s indexed by argument name, keyed by `(filePath, module)`.
+    `none` means the file contains no `:=` (hence zero `Term.namedArgument` nodes). -/
+private initialize namedArgSitesCache :
+    IO.Ref (Std.HashMap String (Option (FileMap × Std.HashMap String (Array NamedArgAppSite)))) ← IO.mkRef {}
+
+/-- Extract (and cache) all `Term.namedArgument` sites in `entry.sourcePath`, indexed by argument name. -/
+private def getNamedArgSitesCached (entry : LoadedModuleIlean) (source : String) :
+    IO (Option (FileMap × Std.HashMap String (Array NamedArgAppSite))) := do
+  let modStr := entry.ilean.module.toString
+  let cacheKey := s!"{entry.sourcePath}::{modStr}"
+  let cached ← namedArgSitesCache.get
+  match cached[cacheKey]? with
+  | some result => return result
+  | none =>
+    let fileMap := FileMap.ofString source
+    let entryEnv ← loadModuleEnvironmentCached modStr
+    let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
+    let rec unwrapCallee (fuel : Nat) (stx : Syntax) : Syntax :=
+      match fuel with
+      | 0 => stx
+      | remaining + 1 =>
+        let k := stx.getKind
+        if k == ``Parser.Term.explicitUniv then
+          unwrapCallee remaining (stx.getArgs[0]?.getD stx)
+        else if k == ``Parser.Term.explicit then
+          unwrapCallee remaining (stx.getArgs[1]?.getD stx)
+        else stx
+    let extractProjInfo (coreFn : Syntax) : Option Name × Option String :=
+      match coreFn with
+      | .ident _ _ val _ =>
+        let clean := val.eraseMacroScopes
+        match clean with
+        | .str parent lastSeg =>
+          if parent != .anonymous then (some clean, some lastSeg) else (none, none)
+        | _ => (none, none)
+      | .node _ kind projArgs =>
+        if kind == ``Parser.Term.proj then
+          match projArgs[2]? with
+          | some (Syntax.ident _ _ val _) =>
+            match val.eraseMacroScopes with
+            | .str _ lastSeg => (none, some lastSeg)
+            | _ => (none, none)
+          | _ => (none, none)
+        else (none, none)
+      | _ => (none, none)
+    let rec walkApp (inQuot : Bool) (stx : Syntax)
+        (acc : Std.HashMap String (Array NamedArgAppSite)) :
+        Std.HashMap String (Array NamedArgAppSite) :=
+      match stx with
+      | .node _ kind args =>
+        if kind == ``Parser.Term.dynamicQuot then
+          if h : 3 < args.size then
+            walkApp true (args[3]'h) acc
+          else acc
+        else
+          let nowInQuot :=
+            if syntaxIsAntiquot stx then false
+            else inQuot || syntaxIsQuot stx
+          let accWithArgs :=
+            if kind == ``Parser.Term.app then
+              match args[0]?, args[1]? with
+              | some fn, some argsNode =>
+                let coreFn := unwrapCallee 8 fn
+                let fnStart? := coreFn.getPos?.map (·.byteIdx)
+                let fnEnd? := coreFn.getTailPos?.map (·.byteIdx)
+                let fnIdentText? :=
+                  match coreFn with
+                  | .ident (.original _ s _ e) _ _ _ => some (String.Pos.Raw.extract source s e)
+                  | _ => none
+                let (projIdentName?, projMethod?) := extractProjInfo coreFn
+                argsNode.getArgs.foldl (init := acc) fun current arg =>
+                  if arg.getKind == ``Parser.Term.namedArgument then
+                    match arg.getArgs[1]? with
+                    | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                      let argName := String.Pos.Raw.extract source s e
+                      let site : NamedArgAppSite := {
+                        inQuot := nowInQuot
+                        fnStart?, fnEnd?, fnIdentText?, projIdentName?, projMethod?
+                        argStartByte := s.byteIdx
+                        argEndByte := e.byteIdx
+                        argLine := (fileMap.toPosition s).line
+                      }
+                      current.insert argName ((current.getD argName #[]).push site)
+                    | _ => current
+                  else current
+              | _, _ => acc
+            else acc
+          args.attach.foldl (fun current ⟨child, _⟩ => walkApp nowInQuot child current) accWithArgs
+      | _ => acc
+    termination_by sizeOf stx
+    decreasing_by
+      · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
+        simp_wf; omega
+      · have := Array.sizeOf_lt_of_mem ‹_›
+        simp_wf; omega
+    let sitesByArg := cmds.foldl (fun acc cmd => walkApp false cmd acc) {}
+    let result := some (fileMap, sitesByArg)
+    namedArgSitesCache.modify fun m => m.insert cacheKey result
+    return result
+
 /-- Collect cross-file `FileRenamePlan`s for named arguments `(oldLocal := ...)` at all `.ilean`
     call sites and macro-quoted calls (including dot-projection calls) of `(parentMod, parentConst)`
     using Lean's real `Parser.parseCommand` `Term.app` + `Term.namedArgument` `Syntax` AST. -/
@@ -1139,124 +1265,83 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     let usages1 := match entry.ilean.references.get? key with | some info => info.usages | none => #[]
     let usages2 := match entry.ilean.references.get? privKey with | some info => info.usages | none => #[]
     let allUsages := usages1 ++ usages2
-    let source ← IO.FS.readFile entry.sourcePath
-    let hasNamedArgText := (source.splitOn ":=").length > 1 && (source.splitOn oldLocal).length > 1
-    let allowQuotedMatch := parentConst.contains '.' || entry.ilean.module.toString == parentMod
-    let hasQuotedCallCandidate :=
-      allowQuotedMatch && hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
-    let hasQuotedProjCandidate :=
-      parentConst.contains '.' && !isPrivateParent && hasNamedArgText && source.contains '`' &&
-        source.contains '.' && (source.splitOn shortMethod).length > 1
-    if (!allUsages.isEmpty && hasNamedArgText) || hasQuotedCallCandidate || hasQuotedProjCandidate then
-      let fileMap := FileMap.ofString source
-      let usageRanges := allUsages.map (locationToByteRange fileMap)
-      let entryEnv ← loadModuleEnvironmentCached entry.ilean.module.toString
-      let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
-      let rec unwrapCallee (fuel : Nat) (stx : Syntax) : Syntax :=
-        match fuel with
-        | 0 => stx
-        | remaining + 1 =>
-          let k := stx.getKind
-          if k == ``Parser.Term.explicitUniv then
-            unwrapCallee remaining (stx.getArgs[0]?.getD stx)
-          else if k == ``Parser.Term.explicit then
-            unwrapCallee remaining (stx.getArgs[1]?.getD stx)
-          else stx
-      let isQuotedProjSyntax (coreFn : Syntax) : Bool :=
-        match coreFn with
-        | .ident _ _ val _ =>
-          let clean := val.eraseMacroScopes
-          match clean with
-          | .str parent lastSeg =>
-            parent != .anonymous && lastSeg == shortMethod &&
-              (clean.toString == parentConst || !(entryEnv.contains clean))
-          | _ => false
-        | .node _ kind projArgs =>
-          if kind == ``Parser.Term.proj then
-            match projArgs[2]? with
-            | some (Syntax.ident _ _ val _) =>
-              match val.eraseMacroScopes with
-              | .str _ lastSeg => lastSeg == shortMethod
-              | _ => false
-            | _ => false
-          else false
-        | _ => false
-      let matchesDirectCallee (inQuot : Bool) (coreFn : Syntax) : Bool :=
-        let matchesUsage :=
-          match coreFn.getPos?, coreFn.getTailPos? with
-          | some fnStart, some fnEnd =>
-            usageRanges.any fun (uStart, uEnd) =>
-              fnStart.byteIdx ≤ uStart && uEnd == fnEnd.byteIdx
-          | _, _ => false
-        if matchesUsage then true
-        else if inQuot && allowQuotedMatch then
-          match coreFn with
-          | .ident (.original _ s _ e) _ _ _ =>
-            String.Pos.Raw.extract source s e == parentConst
-          | _ => false
-        else false
-      let rec walkApp (inQuot : Bool) (stx : Syntax)
-          (acc : Array ByteEdit × Array (ByteEdit × Nat)) : Array ByteEdit × Array (ByteEdit × Nat) :=
-        match stx with
-        | .node _ kind args =>
-          if kind == ``Parser.Term.dynamicQuot then
-            if h : 3 < args.size then
-              walkApp true (args[3]'h) acc
-            else acc
+    let modStr := entry.ilean.module.toString
+    let cacheKey := s!"{entry.sourcePath}::{modStr}"
+    let cachedSites? := (← namedArgSitesCache.get)[cacheKey]?
+    let allowQuotedMatch := parentConst.contains '.' || modStr == parentMod
+    let canMatchQuotedProj := parentConst.contains '.' && !isPrivateParent
+    let indexed? ←
+      match cachedSites? with
+      | some cached => pure cached
+      | none =>
+        let source ← readFileCached entry.sourcePath
+        if (source.splitOn ":=").length ≤ 1 then
+          namedArgSitesCache.modify fun m => m.insert cacheKey none
+          pure none
+        else
+          let hasNamedArgText := (source.splitOn oldLocal).length > 1
+          let hasQuotedCallCandidate :=
+            allowQuotedMatch && hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
+          let hasQuotedProjCandidate :=
+            canMatchQuotedProj && hasNamedArgText && source.contains '`' &&
+              source.contains '.' && (source.splitOn shortMethod).length > 1
+          if (!allUsages.isEmpty && hasNamedArgText) || hasQuotedCallCandidate || hasQuotedProjCandidate then
+            getNamedArgSitesCached entry source
           else
-            let nowInQuot :=
-              if syntaxIsAntiquot stx then false
-              else inQuot || syntaxIsQuot stx
-            let accWithArgs :=
-              if kind == ``Parser.Term.app then
-                match args[0]?, args[1]? with
-                | some fn, some argsNode =>
-                  let coreFn := unwrapCallee 8 fn
-                  if matchesDirectCallee nowInQuot coreFn then
-                    let edits' := argsNode.getArgs.foldl (init := acc.1) fun current arg =>
-                      if arg.getKind == ``Parser.Term.namedArgument then
-                        match arg.getArgs[1]? with
-                        | some (Syntax.ident (.original _ s _ e) _ _ _) =>
-                          if String.Pos.Raw.extract source s e == oldLocal then
-                            current.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := newLocal }
-                          else current
-                        | _ => current
-                      else current
-                    (edits', acc.2)
-                  else if nowInQuot && hasQuotedProjCandidate && isQuotedProjSyntax coreFn then
-                    let projHits' := argsNode.getArgs.foldl (init := acc.2) fun current arg =>
-                      if arg.getKind == ``Parser.Term.namedArgument then
-                        match arg.getArgs[1]? with
-                        | some (Syntax.ident (.original _ s _ e) _ _ _) =>
-                          if String.Pos.Raw.extract source s e == oldLocal then
-                            current.push ({ startByte := s.byteIdx, endByte := e.byteIdx, replacement := newLocal }, (fileMap.toPosition s).line)
-                          else current
-                        | _ => current
-                      else current
-                    (acc.1, projHits')
-                  else acc
-                | _, _ => acc
-              else acc
-            args.attach.foldl (fun current ⟨child, _⟩ => walkApp nowInQuot child current) accWithArgs
-        | _ => acc
-      termination_by sizeOf stx
-      decreasing_by
-        · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
-          simp_wf; omega
-        · have := Array.sizeOf_lt_of_mem ‹_›
-          simp_wf; omega
-      let (directEdits, quotedProjHits) := cmds.foldl (fun acc cmd => walkApp false cmd acc) (#[], #[])
-      let mut edits := directEdits
-      if !quotedProjHits.isEmpty then
-        let quotedProjCandidates :=
-          findQuotedMethodCandidates entryEnv entry.ilean.module.toString shortMethod oldLocal
-        if quotedProjCandidates == #[parentConst] then
-          edits := edits ++ quotedProjHits.map Prod.fst
-        else if quotedProjCandidates.size > 1 && quotedProjCandidates.contains parentConst then
-          for (_, line) in quotedProjHits do
-            IO.eprintln s!"[name-tree] Warning: ambiguous macro-quoted `.{shortMethod} ({oldLocal} := ...)` at {entry.sourcePath}:{line} (candidates: {String.intercalate ", " quotedProjCandidates.toList}); skipped."
-      if !edits.isEmpty then
-        plans := plans.push { filePath := entry.sourcePath, edits }
+            pure none
+    let some (fileMap, sitesByArg) := indexed? | continue
+    let sites := sitesByArg.getD oldLocal #[]
+    if sites.isEmpty then
+      continue
+    let usageRanges := allUsages.map (locationToByteRange fileMap)
+    let mut directEdits : Array ByteEdit := #[]
+    let mut quotedProjHits : Array (ByteEdit × Nat) := #[]
+    let mut entryEnv? : Option Environment := none
+    for site in sites do
+      let matchesUsage :=
+        match site.fnStart?, site.fnEnd? with
+        | some fnStart, some fnEnd =>
+          usageRanges.any fun (uStart, uEnd) => fnStart ≤ uStart && uEnd == fnEnd
+        | _, _ => false
+      let matchesDirect :=
+        matchesUsage || (site.inQuot && allowQuotedMatch && site.fnIdentText? == some parentConst)
+      if matchesDirect then
+        directEdits := directEdits.push {
+          startByte := site.argStartByte, endByte := site.argEndByte, replacement := newLocal
+        }
+      else if site.inQuot && canMatchQuotedProj && site.projMethod? == some shortMethod then
+        let isProjMatch ←
+          match site.projIdentName? with
+          | some clean =>
+            if clean.toString == parentConst then pure true
+            else
+              let env ← match entryEnv? with
+                | some env => pure env
+                | none =>
+                  let env ← loadModuleEnvironmentCached modStr
+                  entryEnv? := some env
+                  pure env
+              pure !(env.contains clean)
+          | none => pure true
+        if isProjMatch then
+          quotedProjHits := quotedProjHits.push (
+            { startByte := site.argStartByte, endByte := site.argEndByte, replacement := newLocal },
+            site.argLine
+          )
+    let mut edits := directEdits
+    if !quotedProjHits.isEmpty then
+      let entryEnv ← match entryEnv? with
+        | some env => pure env
+        | none => loadModuleEnvironmentCached modStr
+      let quotedProjCandidates :=
+        findQuotedMethodCandidates entryEnv modStr shortMethod oldLocal
+      if quotedProjCandidates == #[parentConst] then
+        edits := edits ++ quotedProjHits.map Prod.fst
+      else if quotedProjCandidates.size > 1 && quotedProjCandidates.contains parentConst then
+        for (_, line) in quotedProjHits do
+          IO.eprintln s!"[name-tree] Warning: ambiguous macro-quoted `.{shortMethod} ({oldLocal} := ...)` at {entry.sourcePath}:{line} (candidates: {String.intercalate ", " quotedProjCandidates.toList}); skipped."
+    if !edits.isEmpty then
+      plans := plans.push { filePath := entry.sourcePath, edits }
   return plans
 
 /-- If `targetConst` is a field of a structure or class (public or `private`) in `targetModule`,
