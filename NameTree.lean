@@ -1634,7 +1634,21 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
         match parentConst? with
         | some (pMod, pConst) =>
           if isSigParam then
-            let namedArgs ← collectNamedArgCallPlans ws.modules pMod pConst oldLocal newName
+            let mut namedArgs ← collectNamedArgCallPlans ws.modules pMod pConst oldLocal newName
+            let pEnv ← loadModuleEnvironmentCached pMod
+            let derivedConsts : Array String :=
+              match pEnv.find? pConst.toName with
+              | some (.inductInfo ind) =>
+                let ctorNames := ind.ctors.toArray.map Name.toString
+                let fieldNames :=
+                  match getStructureInfo? pEnv pConst.toName with
+                  | some sinfo => sinfo.fieldNames.map fun fn => s!"{pConst}.{fn}"
+                  | none => #[]
+                ctorNames ++ fieldNames
+              | _ => #[]
+            for derivedConst in derivedConsts do
+              let moreArgs ← collectNamedArgCallPlans ws.modules pMod derivedConst oldLocal newName
+              namedArgs := namedArgs ++ moreArgs
             let attrSpecs ← collectAttributeSpecializePlans ws.modules pMod pConst oldLocal newName
             pure (namedArgs ++ attrSpecs)
           else pure #[]
