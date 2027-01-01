@@ -1344,26 +1344,34 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
     if hP : parentHits.size = 1 then
       let (src, modStr, parentFull, _, defLine) := parentHits[0]'(by omega)
       let declEntry? := ileans.find? fun e => e.sourcePath == src
-      let (sLine, eLine, excludedChildren) :=
+      let (sLine, eLine, excludedChildren) ←
         match declEntry? with
         | some e =>
+          let letRecEndByStart : Std.HashMap Nat Nat ← do
+            let srcText ← IO.FS.readFile src
+            let fm := FileMap.ofString srcText
+            let pEnv ← loadModuleEnvironmentCached modStr
+            let cmds ← parseFileCommandsCached pEnv srcText src
+            let entries := cmds.foldl (fun acc cmd => collectLetRecAstEntries fm cmd acc) #[]
+            pure (entries.foldl (init := {}) fun m (s, ed, _) =>
+              m.insert s (max (m.getD s 0) ed))
           let dr? := e.ilean.decls.get? parentFull <|>
             e.ilean.decls.get? s!"_private.{modStr}.0.{parentFull}"
           match dr? with
           | some dr =>
             let rawStart := dr.range.start.line + 1
-            let rawEnd := dr.range.end.line + 1
+            let rawEnd := max (dr.range.end.line + 1) (letRecEndByStart.getD rawStart 0)
             -- Collect nested child declaration ranges (e.g. `where` helpers / `let rec`s) to
             -- exclude when scanning outer locals, without truncating `rawEnd`.
             let excluded := e.ilean.decls.foldl (init := #[]) fun acc k childDr =>
               if isChildOfIleanConstName k modStr parentFull then
                 let cStart := childDr.range.start.line + 1
-                let cEnd := childDr.range.end.line + 1
+                let cEnd := max (childDr.range.end.line + 1) (letRecEndByStart.getD cStart 0)
                 if (cStart, cEnd) != (rawStart, rawEnd) then
                   acc.push (cStart, cEnd)
                 else acc
               else acc
-            (rawStart, rawEnd, excluded)
+            pure (rawStart, rawEnd, excluded)
           | none =>
             -- Fallback when `ilean.decls` omits a declaration (e.g. `@[expose]` in `module` files):
             -- bound the declaration from `defLine` to the line before the next non-child declaration in `e`.
@@ -1383,13 +1391,13 @@ def resolveSemanticTarget (ileans : Array LoadedModuleIlean) (target : ParsedTar
             let excluded := e.ilean.decls.foldl (init := #[]) fun acc k childDr =>
               if isChildOfIleanConstName k modStr parentFull then
                 let cStart := childDr.range.start.line + 1
-                let cEnd := childDr.range.end.line + 1
+                let cEnd := max (childDr.range.end.line + 1) (letRecEndByStart.getD cStart 0)
                 if cStart ≥ defLine && cEnd ≤ nextFromDecls && (cStart, cEnd) != (defLine, nextFromDecls) then
                   acc.push (cStart, cEnd)
                 else acc
               else acc
-            (defLine, nextFromDecls, excluded)
-        | none => (defLine, 100000, #[])
+            pure (defLine, nextFromDecls, excluded)
+        | none => pure (defLine, 100000, #[])
       return .ok (.localBinder src modStr.toName sLine eLine localName target.lineHint (some (modStr, parentFull)) excludedChildren)
     else if parentHits.size > 1 then
       let listing := String.intercalate "\n  " (parentHits.toList.map fun (src, _, full, _, ln) =>
