@@ -1345,10 +1345,11 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
   return plans
 
 /-- If `targetConst` is a field of a structure or class (public or `private`) in `targetModule`,
-    return its constructor constant name (e.g. `Foo.Bar.mk`) so renaming the field also updates
-    constructor named arguments `Bar.mk (field := ...)`. -/
+    return `(parentStructName, ctorConstName)` (e.g. `(`Foo.Bar, "Foo.Bar.mk")`) so renaming the
+    field also updates constructor named arguments and inherited field references in `extends`
+    sub-structures/classes. -/
 def structureCtorForField? (targetModule targetConst oldShort : String)
-    (isPrivateTarget : Bool := false) : IO (Option String) := do
+    (isPrivateTarget : Bool := false) : IO (Option (Name × String)) := do
   match (targetConst.splitOn ".").reverse with
   | last :: revParent =>
     if last != oldShort || revParent.isEmpty then return none
@@ -1371,11 +1372,270 @@ def structureCtorForField? (targetModule targetConst oldShort : String)
         match env.find? resolvedParent with
         | some (.inductInfo indVal) =>
           match indVal.ctors with
-          | [ctorName] => return some ctorName.toString
+          | [ctorName] => return some (resolvedParent, ctorName.toString)
           | _ => return none
         | _ => return none
       else return none
   | [] => return none
+
+/-- Return `true` iff any binder identifier in `stx` introduces the local name `name`, without
+    descending into type annotations (`typeSpec`, `typeAscription`) or lambda/match bodies. -/
+private partial def binderSyntaxBindsName (stx : Syntax) (name : String) : Bool :=
+  match stx with
+  | .ident _ _ val _ =>
+    match val.eraseMacroScopes with
+    | .str .anonymous s => s == name
+    | _ => false
+  | .node _ kind args =>
+    if kind == ``Parser.Term.typeSpec || kind == ``Parser.Term.typeAscription then
+      if kind == ``Parser.Term.typeAscription then
+        args[1]?.map (binderSyntaxBindsName · name) |>.getD false
+      else false
+    else if kind == ``Parser.Term.explicitBinder || kind == ``Parser.Term.implicitBinder ||
+        kind == ``Parser.Term.strictImplicitBinder then
+      args[1]?.map (binderSyntaxBindsName · name) |>.getD false
+    else if kind == ``Parser.Term.instBinder then
+      args[1]?.map (binderSyntaxBindsName · name) |>.getD false
+    else
+      args.any (binderSyntaxBindsName · name)
+  | _ => false
+
+/-- Return `true` iff a `letDecl` / `haveDecl` node binds `name` in its LHS pattern/identifier. -/
+private partial def letOrHaveDeclBindsName (decl : Syntax) (name : String) : Bool :=
+  match decl with
+  | .node _ kind args =>
+    if kind == ``Parser.Term.letIdDecl || kind == ``Parser.Term.letPatDecl ||
+        kind == ``Parser.Term.letEqnsDecl then
+      args[0]?.map (binderSyntaxBindsName · name) |>.getD false
+    else
+      args[0]?.map (letOrHaveDeclBindsName · name) |>.getD false
+  | _ => false
+
+mutual
+private partial def collectInheritedInBinderType (source oldShort newShort : String)
+    (constUsageRanges : Std.HashSet (Nat × Nat)) (existingStarts : Std.HashSet Nat)
+    (binder : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+  match binder with
+  | .node _ kind args =>
+    if kind == ``Parser.Term.explicitBinder || kind == ``Parser.Term.implicitBinder ||
+        kind == ``Parser.Term.strictImplicitBinder then
+      let acc := match args[2]? with | some ty => collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts ty acc | none => acc
+      match args[3]? with | some dv => collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts dv acc | none => acc
+    else if kind == ``Parser.Term.instBinder then
+      match args[2]? with | some ty => collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts ty acc | none => acc
+    else if kind == ``Parser.Term.typeAscription then
+      match args[3]? with | some ty => collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts ty acc | none => acc
+    else acc
+  | _ => acc
+
+private partial def collectInheritedInBinderList (source oldShort newShort : String)
+    (constUsageRanges : Std.HashSet (Nat × Nat)) (existingStarts : Std.HashSet Nat)
+    (binders : Array Syntax) (acc : Array ByteEdit) : Bool × Array ByteEdit :=
+  binders.foldl (init := (false, acc)) fun (shadowed, cur) b =>
+    if shadowed then (true, cur)
+    else
+      let cur := collectInheritedInBinderType source oldShort newShort constUsageRanges existingStarts b cur
+      if binderSyntaxBindsName b oldShort then (true, cur)
+      else (false, cur)
+
+private partial def collectInheritedInExpr (source oldShort newShort : String)
+    (constUsageRanges : Std.HashSet (Nat × Nat)) (existingStarts : Std.HashSet Nat)
+    (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+  let go := collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts
+  let goBType := collectInheritedInBinderType source oldShort newShort constUsageRanges existingStarts
+  let goBList := collectInheritedInBinderList source oldShort newShort constUsageRanges existingStarts
+  match stx with
+  | .ident (.original _ s _ e) _ val _ =>
+    match val.eraseMacroScopes with
+    | .str .anonymous rawName =>
+      if rawName == oldShort && String.Pos.Raw.extract source s e == oldShort &&
+          !constUsageRanges.contains (s.byteIdx, e.byteIdx) &&
+          !existingStarts.contains s.byteIdx then
+        acc.push { startByte := s.byteIdx, endByte := e.byteIdx, replacement := newShort }
+      else acc
+    | _ => acc
+  | .node _ kind args =>
+    if kind == ``Parser.Term.namedArgument then
+      match args[3]? with | some v => go v acc | none => acc
+    else if kind == ``Parser.Term.structInstField then
+      args.extract 1 args.size |>.foldl (fun cur c => go c cur) acc
+    else if kind == ``Parser.Term.proj then
+      match args[0]? with | some r => go r acc | none => acc
+    else if kind == ``Parser.Term.depArrow then
+      let b := args[0]?.getD Syntax.missing
+      let acc := goBType b acc
+      if binderSyntaxBindsName b oldShort then acc
+      else match args[2]? with | some cod => go cod acc | none => acc
+    else if kind == ``Parser.Term.forall then
+      let binders := args[1]?.map Syntax.getArgs |>.getD #[]
+      let (shadowed, acc) := goBList binders acc
+      let acc := match args[2]? with | some ty => go ty acc | none => acc
+      if shadowed then acc
+      else match args[4]? with | some body => go body acc | none => acc
+    else if kind == ``Parser.Term.fun then
+      match args[1]? with
+      | some fnBody =>
+        if fnBody.getKind == ``Parser.Term.basicFun then
+          let fArgs := fnBody.getArgs
+          let binders := fArgs[0]?.map Syntax.getArgs |>.getD #[]
+          let (shadowed, acc) := goBList binders acc
+          let acc := match fArgs[1]? with | some ty => go ty acc | none => acc
+          if shadowed then acc
+          else match fArgs[3]? with | some body => go body acc | none => acc
+        else go fnBody acc
+      | none => acc
+    else if kind == ``Parser.Term.matchAlt then
+      let patsBind := args[1]?.map (binderSyntaxBindsName · oldShort) |>.getD false
+      if patsBind then acc
+      else match args[3]? with | some rhs => go rhs acc | none => acc
+    else if kind == ``Parser.Term.let || kind == ``Parser.Term.have then
+      -- `[0]="let"|"have"`, `[1]=letConfig`, `[2]=letDecl`, `[3..]=body`
+      let decl := args[2]?.getD Syntax.missing
+      let dArgs := decl.getArgs
+      let inner := if dArgs.size == 1 then dArgs[0]! else decl
+      let iArgs := inner.getArgs
+      let acc :=
+        if inner.getKind == ``Parser.Term.letIdDecl then
+          let binders := iArgs[1]?.map Syntax.getArgs |>.getD #[]
+          let (bShadowed, acc) := goBList binders acc
+          if bShadowed then acc
+          else
+            let acc := match iArgs[2]? with | some ty => go ty acc | none => acc
+            match iArgs[4]? with | some rhs => go rhs acc | none => acc
+        else if inner.getKind == ``Parser.Term.letPatDecl then
+          -- `[0]=pat, [1]=optMatchFallback, [2]=optTypeSpec, [3]=":=", [4]=rhs`
+          let acc := match iArgs[2]? with | some ty => go ty acc | none => acc
+          match iArgs[4]? with | some rhs => go rhs acc | none => acc
+        else if inner.getKind == ``Parser.Term.letEqnsDecl then
+          let binders := iArgs[1]?.map Syntax.getArgs |>.getD #[]
+          let (bShadowed, acc) := goBList binders acc
+          if bShadowed then acc
+          else
+            let acc := match iArgs[2]? with | some ty => go ty acc | none => acc
+            match iArgs[3]? with | some alts => go alts acc | none => acc
+        else acc
+      if letOrHaveDeclBindsName decl oldShort then acc
+      else args.extract 3 args.size |>.foldl (fun cur c => go c cur) acc
+    else if kind == ``Parser.Term.do || kind == ``Parser.Term.byTactic || kind == ``Parser.Term.letrec then
+      acc
+    else if kind == `termDepIfThenElse then
+      -- `if h : cond then t else e`
+      let acc := match args[3]? with | some cond => go cond acc | none => acc
+      if args[1]?.map (binderSyntaxBindsName · oldShort) |>.getD false then acc
+      else
+        let acc := match args[5]? with | some t => go t acc | none => acc
+        match args[7]? with | some e => go e acc | none => acc
+    else if kind == `«term∃_,_» then
+      let binders := args[1]?.map Syntax.getArgs |>.getD #[]
+      let (shadowed, acc) := goBList binders acc
+      if shadowed then acc
+      else match args[3]? with | some body => go body acc | none => acc
+    else if kind == `«term{_:_//_}» then
+      let acc := match args[3]? with | some ty => go ty acc | none => acc
+      if args[1]?.map (binderSyntaxBindsName · oldShort) |>.getD false then acc
+      else match args[5]? with | some body => go body acc | none => acc
+    else
+      args.foldl (fun cur c => go c cur) acc
+  | _ => acc
+end
+
+private def collectInheritedInDeclSig (source oldShort newShort : String)
+    (constUsageRanges : Std.HashSet (Nat × Nat)) (existingStarts : Std.HashSet Nat)
+    (declSig : Syntax) (acc : Array ByteEdit) : Bool × Array ByteEdit :=
+  let sigArgs := declSig.getArgs
+  let binders := sigArgs[0]?.map Syntax.getArgs |>.getD #[]
+  let (shadowed, acc) :=
+    collectInheritedInBinderList source oldShort newShort constUsageRanges existingStarts binders acc
+  if shadowed then (true, acc)
+  else
+    let acc :=
+      match sigArgs[1]? with
+      | some ty => collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts ty acc
+      | none => acc
+    (false, acc)
+
+/-- Collect byte edits for bare inherited-field references (`oldShort`) inside `structFields` of
+    child `structure`/`class` declarations in `entry` that `extends` `parentStructName` (verified via
+    `Lean.findField? entryEnv childStruct oldShort.toName == some parentStructName`). -/
+private def collectInheritedStructFieldEdits (entry : LoadedModuleIlean) (entryEnv : Environment)
+    (source : String) (fileMap : FileMap) (parentStructName : Name)
+    (oldShort newShort : String) (existingEdits : Array ByteEdit) : IO (Array ByteEdit) := do
+  let entryMod := entry.ilean.module.toString
+  let mut childDefLines : Std.HashSet Nat := {}
+  for (ident, refInfo) in entry.ilean.references do
+    match ident with
+    | .const modName constName =>
+      if modName == entryMod then
+        if let some defLoc := refInfo.definition? then
+          let childName := constName.toName
+          if childName != parentStructName &&
+              (Lean.getStructureInfo? entryEnv childName).isSome &&
+              Lean.findField? entryEnv childName oldShort.toName == some parentStructName then
+            childDefLines := childDefLines.insert defLoc.range.start.line
+    | .fvar _ _ => pure ()
+  if childDefLines.isEmpty then
+    return #[]
+  let cmds ← parseFileCommandsCached entryEnv source entry.sourcePath
+  let constUsageRanges := collectConstUsageRanges entry.ilean fileMap none
+  let existingStarts : Std.HashSet Nat :=
+    existingEdits.foldl (init := {}) fun s e => s.insert e.startByte
+  let goExpr := collectInheritedInExpr source oldShort newShort constUsageRanges existingStarts
+  let goSig := collectInheritedInDeclSig source oldShort newShort constUsageRanges existingStarts
+  let rec collectInStructFields (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+    match stx with
+    | .node _ kind args =>
+      if kind == ``Parser.Command.structSimpleBinder then
+        let (shadowed, acc) := match args[2]? with | some sig => goSig sig acc | none => (false, acc)
+        if shadowed then acc
+        else match args[3]? with | some dv => goExpr dv acc | none => acc
+      else if kind == ``Parser.Command.structExplicitBinder then
+        let (shadowed, acc) := match args[3]? with | some sig => goSig sig acc | none => (false, acc)
+        if shadowed then acc
+        else match args[4]? with | some dv => goExpr dv acc | none => acc
+      else if kind == ``Parser.Command.structImplicitBinder || kind == ``Parser.Command.structInstBinder then
+        let (_, acc) := match args[3]? with | some sig => goSig sig acc | none => (false, acc)
+        acc
+      else
+        args.attach.foldl (fun cur ⟨c, _⟩ => collectInStructFields c cur) acc
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf; omega
+  let rec findStructFields (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+    match stx with
+    | .node _ kind args =>
+      if kind == ``Parser.Command.structFields then collectInStructFields stx acc
+      else args.attach.foldl (fun cur ⟨c, _⟩ => findStructFields c cur) acc
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf; omega
+  let rec walkCmds (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+    match stx with
+    | .node _ kind args =>
+      if kind == ``Parser.Command.structure then
+        let declIdLine? :=
+          args[1]?.bind (·.getPos?) |>.map fun pos => (fileMap.toPosition pos).line - 1
+        let isMatchingChild :=
+          match declIdLine? with
+          | some ln => childDefLines.contains ln
+          | none => false
+        if isMatchingChild then
+          let headerBinders := args[2]?.bind (·.getArgs[0]?) |>.map Syntax.getArgs |>.getD #[]
+          let headerShadows := headerBinders.any (binderSyntaxBindsName · oldShort)
+          if headerShadows then acc
+          else match args[4]? with | some body => findStructFields body acc | none => acc
+        else acc
+      else
+        args.attach.foldl (fun cur ⟨c, _⟩ => walkCmds c cur) acc
+    | _ => acc
+  termination_by sizeOf stx
+  decreasing_by
+    have := Array.sizeOf_lt_of_mem ‹_›
+    simp_wf; omega
+  return cmds.foldl (fun acc cmd => walkCmds cmd acc) #[]
 
 /-- Collect byte edits for child-constant locations `(location, suffixLen)` where `suffixLen ≥ 1`
     is the number of dot-components after `targetConst` in the child's full constant name, replacing
@@ -1447,7 +1707,9 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       (source.splitOn oldShort).length > 1 &&
       ((source.splitOn "namespace").length > 1 || (source.splitOn "open").length > 1 ||
        (source.splitOn "export").length > 1)
-    if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate || hasKindCandidate || hasNsCandidate then
+    let hasExtendsCandidate :=
+      isStructField && (source.splitOn "extends").length > 1 && (source.splitOn oldShort).length > 1
+    if !directLocs.isEmpty || !childLocs.isEmpty || hasQuotCandidate || hasKindCandidate || hasNsCandidate || hasExtendsCandidate then
       let fileMap := FileMap.ofString source
       let entryEnv ← loadModuleEnvironmentCached entryMod
       let importsTarget := entryMod == targetModule || entryEnv.header.moduleNames.contains targetModule.toName
@@ -1473,10 +1735,18 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       let kindEdits ←
         if !importsTarget || !hasKindCandidate then pure #[]
         else collectKindAttrEditsInSource entryEnv source entry.sourcePath targetConst oldShort newShort
-      let allEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits ++ kindEdits
+      let preInheritedEdits := directEdits ++ childEdits ++ nsEdits ++ quotEdits ++ kindEdits
+      let inheritedFieldEdits ←
+        match ctorOpt with
+        | some (parentStructName, _) =>
+          if importsTarget && hasExtendsCandidate then
+            collectInheritedStructFieldEdits entry entryEnv source fileMap parentStructName oldShort newShort preInheritedEdits
+          else pure #[]
+        | none => pure #[]
+      let allEdits := preInheritedEdits ++ inheritedFieldEdits
       if !allEdits.isEmpty then
         plans := plans.push { filePath := entry.sourcePath, edits := allEdits }
-  if let some ctorConst := ctorOpt then
+  if let some (_, ctorConst) := ctorOpt then
     let ctorArgPlans ← collectNamedArgCallPlans ileans targetModule ctorConst oldShort newShort
     plans := plans ++ ctorArgPlans
   return plans
