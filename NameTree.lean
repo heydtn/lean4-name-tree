@@ -1271,25 +1271,49 @@ def findGlobalCandidatesInIleans (ileans : Array LoadedModuleIlean)
         | _, _ => inner
   if !exactHits.isEmpty then exactHits
   else
-    ileans.foldl (init := #[]) fun acc entry =>
-      let fileOk := match fileHint? with | none => true | some f => entry.sourcePath == f
-      if !fileOk then acc
-      else
-        let modStr := entry.ilean.module.toString
-        let modParts := modStr.splitOn "."
-        let localParts := if modParts.isPrefixOf symParts then symParts.drop modParts.length else symParts
-        let suffix := String.intercalate "." localParts
-        entry.ilean.references.foldl (init := acc) fun inner ident refInfo =>
-          match ident, refInfo.definition? with
-          | .const m c, some defLoc =>
-            if m == modStr then
-              let userName := stripIleanPrivatePrefix modStr c
-              if userName == suffix || userName.endsWith ("." ++ suffix) then
-                let short := (userName.splitOn ".").getLast?.getD userName
-                inner.push (entry.sourcePath, modStr, userName, short, defLoc.startPosLine + 1)
+    let suffixHits :=
+      ileans.foldl (init := #[]) fun acc entry =>
+        let fileOk := match fileHint? with | none => true | some f => entry.sourcePath == f
+        if !fileOk then acc
+        else
+          let modStr := entry.ilean.module.toString
+          let modParts := modStr.splitOn "."
+          let localParts := if modParts.isPrefixOf symParts then symParts.drop modParts.length else symParts
+          let suffix := String.intercalate "." localParts
+          entry.ilean.references.foldl (init := acc) fun inner ident refInfo =>
+            match ident, refInfo.definition? with
+            | .const m c, some defLoc =>
+              if m == modStr then
+                let userName := stripIleanPrivatePrefix modStr c
+                if userName == suffix || userName.endsWith ("." ++ suffix) then
+                  let short := (userName.splitOn ".").getLast?.getD userName
+                  inner.push (entry.sourcePath, modStr, userName, short, defLoc.startPosLine + 1)
+                else inner
               else inner
-            else inner
-          | _, _ => inner
+            | _, _ => inner
+    if !suffixHits.isEmpty then suffixHits
+    else
+      -- Pure `namespace Foo` targeting: if no `.const` matches `symbol` directly, check if any
+      -- defined `.const` lives under `symbol ++ "."` and return one canonical namespace candidate.
+      let nsPrefix := symbol ++ "."
+      let short := (symbol.splitOn ".").getLast?.getD symbol
+      let nsHit? := ileans.findSome? fun entry =>
+        let fileOk := match fileHint? with | none => true | some f => entry.sourcePath == f
+        if !fileOk then none
+        else
+          let modStr := entry.ilean.module.toString
+          let hasChild := entry.ilean.references.foldl (init := false) fun found ident refInfo =>
+            if found then true
+            else
+              match ident, refInfo.definition? with
+              | .const m c, some _ =>
+                m == modStr && (stripIleanPrivatePrefix modStr c).startsWith nsPrefix
+              | _, _ => false
+          if hasChild then some (entry.sourcePath, modStr, symbol, short, 1)
+          else none
+      match nsHit? with
+      | some hit => #[hit]
+      | none => #[]
 
 /-- Resolve a `ParsedTarget` against `ileans` without silent ambiguity:
     - `<file.lean>` → `.fileModule`
@@ -1631,13 +1655,20 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
     return .ok (plans, none)
   | .localBinder filePath modName sLine eLine oldLocal lineFilter parentConst? excludedChildren =>
     let fileVacatedLocals := vacatedLocalsByFile.getD filePath #[]
+    let entryOpt := ws.modules.find? fun e => e.sourcePath == filePath
     let constUsageRanges ←
-      match ws.modules.find? fun e => e.sourcePath == filePath with
+      match entryOpt with
       | some entry =>
         let source ← IO.FS.readFile filePath
         pure (collectConstUsageRanges entry.ilean (FileMap.ofString source) none)
       | none => pure {}
-    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter fileVacatedLocals excludedChildren constUsageRanges with
+    let declLineRanges : Array (Nat × Nat) :=
+      match parentConst?, entryOpt with
+      | none, some entry =>
+        entry.ilean.decls.foldl (init := #[]) fun acc _ dr =>
+          acc.push (dr.range.start.line + 1, dr.range.end.line + 1)
+      | _, _ => #[]
+    match ← collectLocalRenamePlan filePath modName sLine eLine oldLocal newName lineFilter fileVacatedLocals excludedChildren constUsageRanges declLineRanges with
     | .error msg => return .error msg
     | .ok (plan, isSigParam) =>
       let callerPlans ←
@@ -1646,12 +1677,15 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
           if isSigParam then
             let mut namedArgs ← collectNamedArgCallPlans ws.modules pMod pConst oldLocal newName
             let pEnv ← loadModuleEnvironmentCached pMod
+            let resolvedPName :=
+              if (pEnv.find? pConst.toName).isSome then pConst.toName
+              else s!"_private.{pMod}.0.{pConst}".toName
             let derivedConsts : Array String :=
-              match pEnv.find? pConst.toName with
+              match pEnv.find? resolvedPName with
               | some (.inductInfo ind) =>
                 let ctorNames := ind.ctors.toArray.map Name.toString
                 let fieldNames :=
-                  match getStructureInfo? pEnv pConst.toName with
+                  match getStructureInfo? pEnv resolvedPName with
                   | some sinfo => sinfo.fieldNames.map fun fn => s!"{pConst}.{fn}"
                   | none => #[]
                 ctorNames ++ fieldNames
@@ -1662,7 +1696,50 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
             let attrSpecs ← collectAttributeSpecializePlans ws.modules pMod pConst oldLocal newName
             pure (namedArgs ++ attrSpecs)
           else pure #[]
-        | none => pure #[]
+        | none =>
+          -- Section `variable (vx : T)`: find every declaration in this file that uses `vx`
+          -- (either via a usage edit in `plan` or via a `forallE` binder named `oldLocal` in `pEnv`)
+          -- and update `(oldLocal := ...)` named arguments at callers of those declarations.
+          match entryOpt with
+          | none => pure #[]
+          | some entry =>
+            let source ← IO.FS.readFile filePath
+            let fileMap := FileMap.ofString source
+            let editLines := plan.edits.map fun e => (fileMap.toPosition ⟨e.startByte⟩).line
+            let pMod := modName.toString
+            let pEnv ← loadModuleEnvironmentCached pMod
+            let sectionEndLine ← findEnclosingSectionEndLine pEnv source filePath sLine
+            let allLocalGroups : Array LocalFVarGroup :=
+              match (← localFVarFileCache.get)[filePath]? with
+              | some cachedOutput => parseLocalFVarOutput cachedOutput 0 1000000000 #[]
+              | none => #[]
+            let rec exprHasBinderNamed (targetName : Name) : Expr → Bool
+              | .forallE bName _ body _ => bName == targetName || exprHasBinderNamed targetName body
+              | _ => false
+            let affectedConsts : Array String :=
+              entry.ilean.decls.foldl (init := #[]) fun acc k dr =>
+                let dStart := dr.range.start.line + 1
+                let dEnd := dr.range.end.line + 1
+                if dStart ≥ sLine && dStart ≤ sectionEndLine then
+                  let userConst := stripIleanPrivatePrefix pMod k
+                  let hasEditInDecl := editLines.any fun ln => dStart ≤ ln && ln ≤ dEnd
+                  let shadowsLocally :=
+                    allLocalGroups.any fun g =>
+                      g.name == oldLocal && dStart ≤ g.defLine && g.defLine ≤ dEnd
+                  let hasForallBinder :=
+                    !shadowsLocally &&
+                    (match pEnv.find? k.toName with
+                     | some cinfo => exprHasBinderNamed oldLocal.toName cinfo.type
+                     | none => false)
+                  if hasEditInDecl || hasForallBinder then
+                    acc.push userConst
+                  else acc
+                else acc
+            let mut sectionCallPlans : Array FileRenamePlan := #[]
+            for affectedConst in affectedConsts do
+              let moreArgs ← collectNamedArgCallPlans ws.modules pMod affectedConst oldLocal newName
+              sectionCallPlans := sectionCallPlans ++ moreArgs
+            pure sectionCallPlans
       let combined := if plan.edits.isEmpty then callerPlans else #[plan] ++ callerPlans
       return .ok (combined, none)
   | .fileModule oldFilePath oldModName =>
