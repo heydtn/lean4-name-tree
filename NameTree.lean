@@ -1608,7 +1608,8 @@ def executeRefsCommand (rawTarget : String) (jsonOutput : Bool)
 def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newName : String)
     (vacatedGlobals : Std.HashSet String)
     (vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × Array (Nat × Nat) × String × String × LocalLineFilter)))
-    (vacatedFiles : Std.HashSet String) :
+    (vacatedFiles : Std.HashSet String)
+    (batchGlobalRenames : Std.HashMap (Bool × String × String) String := {}) :
     IO (Except String (Array FileRenamePlan × Option (String × String))) := do
   match resolved with
   | .syntaxCategory _ _ oldCat =>
@@ -1624,7 +1625,7 @@ def planResolvedRename (ws : WorkspaceIleans) (resolved : ResolvedTarget) (newNa
   | .globalDecl _ modStr fullConst oldShort =>
     if newName == oldShort then
       return .ok (#[], none)
-    let plans ← collectGlobalRenamePlans ws.modules modStr fullConst oldShort newName
+    let plans ← collectGlobalRenamePlans ws.modules modStr fullConst oldShort newName batchGlobalRenames
     if plans.isEmpty then
       return .error s!"No `.ilean` references found for `{fullConst}`."
     return .ok (plans, none)
@@ -1903,10 +1904,13 @@ def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
   if let some errMsg := findBatchGlobalCollisions? ws.modules batchGlobals then
     IO.eprintln s!"[name-tree] Error: {errMsg}"
     return 1
+  let batchGlobalRenames : Std.HashMap (Bool × String × String) String :=
+    batchGlobals.foldl (init := {}) fun acc (isPriv, modStr, fullConst, newName) =>
+      acc.insert (isPriv, if isPriv then modStr else "", fullConst) newName
   let mut allPlans : Array FileRenamePlan := #[]
   let mut fileRenames : Array (String × String) := #[]
   for (resolved, newName) in resolvedPairs do
-    match ← planResolvedRename ws resolved newName vacatedGlobals vacatedLocalsByFile vacatedFiles with
+    match ← planResolvedRename ws resolved newName vacatedGlobals vacatedLocalsByFile vacatedFiles batchGlobalRenames with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 1
     | .ok (plans, fileMove?) =>
       allPlans := allPlans ++ plans

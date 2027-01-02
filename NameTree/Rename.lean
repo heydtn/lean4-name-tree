@@ -809,54 +809,1950 @@ def collectNamespaceCommandEdits (environment : Environment) (source filePath ta
     walkCmd 64 stack opened cmd acc
   return edits
 
-/-- Collect qualified identifier edits inside Lean syntax quotations `` `(...) `` and double-backtick
-    name quotations ``` ``... ``` matching `targetConst` or `targetConst.<child>` via cached AST. -/
-def collectSyntaxQuotationEdits (environment : Environment) (source filePath targetConst : String)
-    (oldShort newShort : String) : IO (Array ByteEdit) := do
-  if !targetConst.contains '.' || !source.contains '`' || (source.splitOn targetConst).length ≤ 1 then
-    return #[]
-  let cmds ← parseFileCommandsCached environment source filePath
-  let rec walkQuoted (inQuot : Bool) (stx : Syntax) (acc : Array ByteEdit) : Array ByteEdit :=
+/-- Unwrap `mdata` and `letE` wrappers on `ty`. -/
+private def unwrapTypeHead (ty : Expr) : Expr :=
+  match ty with
+  | .mdata _ b => unwrapTypeHead b
+  | .letE _ _ _ b _ => unwrapTypeHead b
+  | other => other
+
+/-- Filter mode for an opened namespace (`open Foo`, `open Foo (a b)`, `open Foo hiding a b`). -/
+private inductive OpenedScopeMode where
+  | all
+  | only (names : Array String)
+  | hiding (names : Array String)
+  deriving BEq
+
+/-- One active `open` scope entry with its `ScopeStack` depth, resolved namespace parts, and filter mode. -/
+private structure OpenedScope where
+  depth : Nat
+  nsParts : List String
+  mode : OpenedScopeMode
+  deriving BEq
+
+/-- Extract identifier strings from a `Syntax` list node (e.g. `open Foo (a b)` or `open Foo hiding a b`). -/
+private def extractIdentListStrings (source : String) (listNode : Syntax) : Array String :=
+  listNode.getArgs.foldl (init := #[]) fun acc stx =>
     match stx with
-    | .ident (.original _ startPos _ endPos) _ _ _ =>
+    | .ident (.original _ s _ e) _ _ _ => acc.push (String.Pos.Raw.extract source s e)
+    | _ => acc
+
+/-- Update `opened` namespace list (head = innermost / most recent) for an `open` declaration node
+    (`openSimple`, `openOnly`, or `openHiding`). -/
+private def applyOpenDeclToOpened (source : String) (stack : ScopeStack)
+    (opened : List OpenedScope) (openDecl : Syntax) : List OpenedScope :=
+  let addForNs (cur : List OpenedScope) (nsStx : Syntax) (mode : OpenedScopeMode) : List OpenedScope :=
+    let firstSeg :=
+      match nsStx with
+      | .ident (.original _ s _ e) _ _ _ =>
+        let sl := String.Pos.Raw.extract source s e
+        (sl.splitOn ".").headD sl
+      | _ => ""
+    let eligible := cur.filter fun o =>
+      match o.mode with
+      | .all => true
+      | .only _ => false
+      | .hiding names => !names.contains firstSeg
+    let baseList := eligible.map fun o => (o.depth, o.nsParts)
+    let added := addOpenedNamespaceIdent source stack baseList nsStx
+    let newCount := added.length - baseList.length
+    let newEntries := (added.take newCount).map fun (d, ps) => { depth := d, nsParts := ps, mode }
+    newEntries ++ cur
+  let k := openDecl.getKind
+  if k == ``Parser.Command.openSimple then
+    match openDecl.getArgs[0]? with
+    | some idList =>
+      idList.getArgs.foldl (init := opened) fun curOpened idStx =>
+        addForNs curOpened idStx .all
+    | none => opened
+  else if k == ``Parser.Command.openHiding then
+    match openDecl.getArgs[0]?, openDecl.getArgs[2]? with
+    | some nsId, some hiddenList =>
+      addForNs opened nsId (.hiding (extractIdentListStrings source hiddenList))
+    | some nsId, none => addForNs opened nsId .all
+    | _, _ => opened
+  else if k == ``Parser.Command.openOnly then
+    match openDecl.getArgs[0]?, openDecl.getArgs[2]? with
+    | some nsId, some onlyList =>
+      addForNs opened nsId (.only (extractIdentListStrings source onlyList))
+    | _, _ => opened
+  else opened
+
+/-- Resolve a possibly partially-qualified or unqualified identifier `slice` in the current
+    `(stack, opened)` scope against `env`, returning `(isPrivInEntry, fullConstName, prefixPartsLen)`
+    for the highest-precedence match in Lean's namespace resolution order. -/
+private def resolveIdentInScope (env : Environment) (entryMod : String)
+    (stack : ScopeStack) (opened : List OpenedScope) (slice : String) :
+    Option (Bool × String × Nat) :=
+  let isRooted := slice.startsWith "_root_."
+  let cleanSlice := if isRooted then (slice.drop "_root_.".length).toString else slice
+  if cleanSlice.isEmpty then none
+  else
+    let firstSeg := (cleanSlice.splitOn ".").headD cleanSlice
+    let checkPrefix (pfxParts : List String) : Option (Bool × String × Nat) :=
+      let full :=
+        if pfxParts.isEmpty then cleanSlice
+        else String.intercalate "." pfxParts ++ "." ++ cleanSlice
+      let fullName := full.toName
+      if env.contains fullName then some (false, full, pfxParts.length)
+      else if !entryMod.isEmpty && env.contains (Lean.mkPrivateNameCore entryMod.toName fullName) then
+        some (true, full, pfxParts.length)
+      else none
+    if isRooted then checkPrefix []
+    else
+      let nsParts := activeNamespaceParts stack
+      let nsPrefixes : List (List String) :=
+        (List.range nsParts.length).reverse.map fun i => nsParts.take (i + 1)
+      let openPrefixes : List (List String) :=
+        opened.filterMap fun o =>
+          match o.mode with
+          | .all => some o.nsParts
+          | .only names => if names.contains firstSeg || names.contains cleanSlice then some o.nsParts else none
+          | .hiding names => if names.contains firstSeg || names.contains cleanSlice then none else some o.nsParts
+      let allPrefixes := nsPrefixes ++ openPrefixes ++ [[]]
+      allPrefixes.findSome? checkPrefix
+
+/-- Peel parentheses/applications/explicit markers from a type syntax node and resolve its head
+    identifier in `(stack, opened)` against `env`. -/
+private def extractAscribedTypeName? (env : Environment) (entryMod : String)
+    (stack : ScopeStack) (opened : List OpenedScope) (source : String)
+    (tyStx : Syntax) : Option Name :=
+  let rec peel (fuel : Nat) (stx : Syntax) : Option Syntax :=
+    match fuel with
+    | 0 => none
+    | remaining + 1 =>
+      match stx with
+      | .ident .. => some stx
+      | .node _ kind args =>
+        if kind == `null && args.size == 1 then
+          args[0]?.bind (peel remaining)
+        else if kind == ``Parser.Term.paren then
+          args[1]?.bind (peel remaining)
+        else if kind == ``Parser.Term.app || kind == ``Parser.Term.explicitUniv then
+          args[0]?.bind (peel remaining)
+        else if kind == ``Parser.Term.explicit then
+          args[1]?.bind (peel remaining)
+        else none
+      | _ => none
+  match peel 16 tyStx with
+  | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+    let slice := String.Pos.Raw.extract source s e
+    match resolveIdentInScope env entryMod stack opened slice with
+    | some (true, full, _) => some (Lean.mkPrivateNameCore entryMod.toName full.toName)
+    | some (false, full, _) => some full.toName
+    | none => none
+  | _ => none
+
+/-- Collect simple binder variable names introduced by `stx` (e.g. `fun` / `let` / `matchAlt`
+    binders) so single-segment bound locals inside syntax quotations are never mistaken for constants.
+    When `ctorEnv?` is provided (for `matchAlt` patterns), bare identifiers that resolve in scope
+    to an inductive constructor (`.ctorInfo`) are NOT treated as bound locals. -/
+private def collectBinderNames (source : String) (stx : Syntax)
+    (acc : Std.HashSet String)
+    (ctorEnv? : Option (Environment × String × ScopeStack × List OpenedScope) := none) :
+    Std.HashSet String :=
+  match stx with
+  | .ident (.original _ s _ e) _ _ _ =>
+    let slice := String.Pos.Raw.extract source s e
+    if !slice.contains '.' && slice != "_" then
+      let isNullaryCtor : Bool :=
+        match ctorEnv? with
+        | some (env, entryMod, stack, opened) =>
+          match resolveIdentInScope env entryMod stack opened slice with
+          | some (isPriv, full, _) =>
+            let lookupName := if isPriv then Lean.mkPrivateNameCore entryMod.toName full.toName else full.toName
+            match env.find? lookupName with
+            | some (.ctorInfo _) => true
+            | _ => false
+          | none => false
+        | none => false
+      if isNullaryCtor then acc else acc.insert slice
+    else acc
+  | .node _ kind args =>
+    if kind == ``Parser.Term.hole || kind == ``Parser.Term.dotIdent || syntaxIsAntiquot stx then
+      acc
+    else if kind == ``Parser.Term.typeAscription then
+      -- In `fun (x y : T) => ...`, `args[1]` is `x` or `Term.app x #[y]`; collect ALL binder vars
+      -- when outside constructor patterns (`ctorEnv?.isNone`), or pattern vars otherwise.
+      if h : 1 < args.size then
+        match ctorEnv? with
+        | none =>
+          let rec collectAllIds (s : Syntax) (a : Std.HashSet String) : Std.HashSet String :=
+            match s with
+            | .ident (.original _ sp _ ep) _ _ _ =>
+              let sl := String.Pos.Raw.extract source sp ep
+              if !sl.contains '.' && sl != "_" then a.insert sl else a
+            | .node _ k as_ =>
+              if k == ``Parser.Term.hole || syntaxIsAntiquot s then a
+              else as_.attach.foldl (fun c ⟨ch, _⟩ => collectAllIds ch c) a
+            | _ => a
+          termination_by sizeOf s
+          decreasing_by
+            have := Array.sizeOf_lt_of_mem ‹_›; simp_wf; omega
+          collectAllIds (args[1]'h) acc
+        | some _ => collectBinderNames source (args[1]'h) acc ctorEnv?
+      else acc
+    else if kind == ``Parser.Term.explicitBinder || kind == ``Parser.Term.implicitBinder ||
+        kind == ``Parser.Term.strictImplicitBinder || kind == `Lean.bracketedExplicitBinders then
+      if h : 1 < args.size then collectBinderNames source (args[1]'h) acc none else acc
+    else if kind == `Lean.unbracketedExplicitBinders then
+      if h : 0 < args.size then collectBinderNames source (args[0]'h) acc none else acc
+    else if kind == ``Parser.Term.instBinder then
+      if h : 1 < args.size then collectBinderNames source (args[1]'h) acc none else acc
+    else if kind == ``Parser.Term.letIdDecl || kind == ``Parser.Term.letEqnsDecl then
+      if h : 0 < args.size then collectBinderNames source (args[0]'h) acc none else acc
+    else if kind == ``Parser.Term.letRecDecl then
+      if h : 2 < args.size then collectBinderNames source (args[2]'h) acc none else acc
+    else if kind == ``Parser.Term.letPatDecl then
+      if h : 0 < args.size then collectBinderNames source (args[0]'h) acc ctorEnv? else acc
+    else if kind == ``Parser.Term.doIdDecl then
+      if h : 0 < args.size then collectBinderNames source (args[0]'h) acc none else acc
+    else if kind == ``Parser.Term.doPatDecl then
+      if h : 0 < args.size then collectBinderNames source (args[0]'h) acc ctorEnv? else acc
+    else if kind == ``Parser.Term.doForDecl then
+      let acc0 := if h0 : 0 < args.size then collectBinderNames source (args[0]'h0) acc none else acc
+      if h1 : 1 < args.size then collectBinderNames source (args[1]'h1) acc0 ctorEnv? else acc0
+    else if kind == ``Parser.Term.structInst then
+      -- Only collect pattern binders from `structInstFields` (`args[2]`), never the ascribed type (`args[4]`).
+      if h : 2 < args.size then collectBinderNames source (args[2]'h) acc ctorEnv? else acc
+    else if kind == ``Parser.Term.structInstField then
+      -- For `{ bar := x }`, collect only `rhs` (`args[1]`), skipping field label `bar`; for punned `{ bar }`, collect `args[0]`.
+      match args[1]? with
+      | some rhs =>
+        if rhs.getArgs.isEmpty then
+          if h0 : 0 < args.size then collectBinderNames source (args[0]'h0) acc none else acc
+        else
+          if h1 : 1 < args.size then collectBinderNames source (args[1]'h1) acc ctorEnv? else acc
+      | none => acc
+    else if kind == ``Parser.Term.namedArgument then
+      -- In `S.mk (bar := x)`, only `args[3]` (`x`) is the bound pattern; skip parameter label `bar`.
+      if h : 3 < args.size then collectBinderNames source (args[3]'h) acc ctorEnv? else acc
+    else if kind == ``Parser.Term.app then
+      -- In pattern applications `Ctor x y`, skip `args[0]` (the constructor) and collect arg binders.
+      if h : 1 < args.size then collectBinderNames source (args[1]'h) acc ctorEnv? else acc
+    else
+      args.attach.foldl (fun cur ⟨child, _⟩ => collectBinderNames source child cur ctorEnv?) acc
+  | _ => acc
+termination_by sizeOf stx
+decreasing_by
+  all_goals
+    first
+    | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem ‹_›); simp_wf; omega)
+    | (have := Array.sizeOf_lt_of_mem ‹_›; simp_wf; omega)
+
+/-- Distinguish `.ctor` (`dotIdent`, optionally applied to `appliedArgs` definite positional arguments),
+    field/method projection `($x).field` / `x.field` (`proj`, which cannot resolve to constructors),
+    and struct literal / destructuring fields `{ field := ... }` (`structField`). -/
+private inductive QuotedDotKind where
+  | dotIdent (appliedArgs : Nat) (ascribedType? : Option Name)
+  | proj (ascribedType? : Option Name)
+  | structField (ascribedType? : Option Name) (allFields : Array String)
+  deriving BEq, Hashable
+
+/-- Convert a structure origin `Name` and `shortName` into `(isPrivInMod, "UserOrigin.shortName")`
+    if visible from `entryMod`. -/
+private def structOriginCandidate? (entryMod shortName : String) (originStruct : Name) :
+    Option (Bool × String) :=
+  let privPrefix := s!"_private.{entryMod}.0."
+  if Lean.isPrivateName originStruct then
+    if originStruct.toString.startsWith privPrefix then
+      (Lean.privateToUserName? originStruct).map fun u => (true, s!"{u}.{shortName}")
+    else none
+  else if originStruct.isInternalDetail then none
+  else some (false, s!"{originStruct}.{shortName}")
+
+/-- Find all candidate structure field constants `(isPrivInMod, "OriginStruct.shortName")` in `env`
+    consistent with optional `ascribedType?` and all top-level field names `allFields` of a
+    macro-quoted struct literal `{ ... }`. -/
+private def findQuotedStructFieldCandidates (env : Environment) (entryMod shortName : String)
+    (ascribedType? : Option Name) (allFields : Array String) : Array (Bool × String) :=
+  let fieldName := shortName.toName
+  let scanAll : Array (Bool × String) :=
+    let found := env.constants.fold (init := (#[] : Array (Bool × String))) fun acc constName _ =>
+      if !Lean.isStructure env constName then acc
+      else if !allFields.all (fun f => (Lean.findField? env constName f.toName).isSome) then acc
+      else
+        match Lean.findField? env constName fieldName with
+        | some originStruct =>
+          match structOriginCandidate? entryMod shortName originStruct with
+          | some cand => if acc.contains cand then acc else acc.push cand
+          | none => acc
+        | none => acc
+    found.qsort fun a b => if a.2 == b.2 then !a.1 && b.1 else a.2 < b.2
+  match ascribedType? with
+  | some tyName =>
+    if Lean.isStructure env tyName then
+      match Lean.findField? env tyName fieldName with
+      | some originStruct =>
+        match structOriginCandidate? entryMod shortName originStruct with
+        | some cand => #[cand]
+        | none => #[]
+      | none => #[]
+    else scanAll
+  | none => scanAll
+
+/-- Find all user-facing non-private (or `entryMod`-private) constants in `env` whose last
+    component equals `shortName` and which live inside a namespace/type (`parent != .anonymous`),
+    filtered soundly by `QuotedDotKind`. -/
+private def findQuotedDotIdentCandidates (env : Environment) (entryMod shortName : String)
+    (dotKind : QuotedDotKind) : Array (Bool × String) :=
+  match dotKind with
+  | .structField ascribedType? allFields =>
+    findQuotedStructFieldCandidates env entryMod shortName ascribedType? allFields
+  | _ =>
+    let privPrefix := s!"_private.{entryMod}.0."
+    let runSearch (filterAscribed? : Option Name) : Array (Bool × String) :=
+      let ascribedUserName? : Option Name :=
+        filterAscribed?.map fun n => (Lean.privateToUserName? n).getD n
+      let inheritedOrigin? : Option Name :=
+        match dotKind, filterAscribed? with
+        | .proj _, some tyName =>
+          if Lean.isStructure env tyName then Lean.findField? env tyName shortName.toName
+          else none
+        | _, _ => none
+      let found := env.constants.fold (init := (#[] : Array (Bool × String))) fun acc constName cinfo =>
+        if isAuxRecursor env constName then acc
+        else
+          let (isPrivInMod, userName?) : Bool × Option Name :=
+            if Lean.isPrivateName constName then
+              if constName.toString.startsWith privPrefix then (true, Lean.privateToUserName? constName)
+              else (false, none)
+            else (false, some constName)
+          match userName? with
+          | none => acc
+          | some userName =>
+            if userName.isInternalDetail then acc
+            else
+              let matchesKind : Bool :=
+                match dotKind with
+                | .proj _ =>
+                  match cinfo with
+                  | .ctorInfo _ => false
+                  | _ => true
+                | .dotIdent appliedArgs _ =>
+                  if appliedArgs == 0 then true
+                  else
+                    match cinfo with
+                    | .ctorInfo cv => cv.numFields > 0
+                    | _ =>
+                      match unwrapTypeHead cinfo.type with
+                      | .forallE .. => true
+                      | .app fn _ =>
+                        match fn.getAppFn with
+                        | .const n _ => env.find? n |>.map (fun ci => match ci with | .defnInfo _ => true | _ => false) |>.getD true
+                        | _ => true
+                      | .const n _ => env.find? n |>.map (fun ci => match ci with | .defnInfo _ => true | _ => false) |>.getD true
+                      | _ => true
+                | .structField .. => false
+              if !matchesKind then acc
+              else
+                match userName with
+                | .str parent lastSeg =>
+                  let matchesAscribed : Bool :=
+                    match ascribedUserName? with
+                    | none => true
+                    | some tyUser =>
+                      parent == tyUser ||
+                        match inheritedOrigin? with
+                        | some orig =>
+                          let origUser := (Lean.privateToUserName? orig).getD orig
+                          parent == origUser
+                        | none => false
+                  let userStr := userName.toString
+                  if parent != .anonymous && lastSeg == shortName && matchesAscribed &&
+                      !acc.contains (isPrivInMod, userStr) then
+                    acc.push (isPrivInMod, userStr)
+                  else acc
+                | _ => acc
+      found.qsort fun a b => if a.2 == b.2 then !a.1 && b.1 else a.2 < b.2
+    let ascribedRaw? : Option Name :=
+      match dotKind with
+      | .dotIdent _ ty? => ty?
+      | .proj ty? => ty?
+      | .structField ty? _ => ty?
+    match ascribedRaw? with
+    | some _ =>
+      let narrowed := runSearch ascribedRaw?
+      -- Fall back to unfiltered search if `ascribedRaw?` is an `abbrev` alias or child struct calling an inherited `def`.
+      if narrowed.isEmpty then runSearch none else narrowed
+    | none => runSearch none
+
+/-- Per-process cache of raw file sources keyed by `filePath` so `--batch` pre-filters never
+    re-read the same file from disk. -/
+private initialize fileSourceCache : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
+
+private def readFileCached (filePath : String) : IO String := do
+  let cached ← fileSourceCache.get
+  match cached[filePath]? with
+  | some src => return src
+  | none =>
+    let src ← IO.FS.readFile filePath
+    fileSourceCache.modify fun m => m.insert filePath src
+    return src
+
+/-- Return `true` iff any `.ilean` in `ileans` (that imports `macroMod` or equals `macroMod`)
+    records a macro-expanded usage of `constName` (an alphabetic-headed usage span whose source text
+    does not end with `shortName`). -/
+private def hasMacroExpandedUsageInIleans (ileans : Array LoadedModuleIlean)
+    (constName shortName : String) (isPriv : Bool) (privMod macroMod : String) : IO Bool := do
+  let macroModName := macroMod.toName
+  for entry in ileans do
+    let entryMod := entry.ilean.module.toString
+    for (ident, refInfo) in entry.ilean.references do
+      match ident with
+      | .const modName cName =>
+        let matchesConst :=
+          if isPriv then modName == privMod && cName == s!"_private.{privMod}.0.{constName}"
+          else cName == constName
+        if matchesConst && !refInfo.usages.isEmpty then
+          let source ← readFileCached entry.sourcePath
+          let fileMap := FileMap.ofString source
+          let mut foundAlpha := false
+          for u in refInfo.usages do
+            if !foundAlpha then
+              let (s, e) := locationToByteRange fileMap u
+              if s < e && e ≤ source.utf8ByteSize then
+                let slice := String.Pos.Raw.extract source ⟨s⟩ ⟨e⟩
+                let lastComp := (slice.splitOn ".").getLastD slice
+                if lastComp != shortName && slice.front.isAlpha then
+                  foundAlpha := true
+          if foundAlpha then
+            if macroMod.isEmpty || entryMod == macroMod then
+              return true
+            let env ← loadModuleEnvironmentCached entryMod
+            if env.header.moduleNames.contains macroModName then
+              return true
+      | .fvar _ _ => pure ()
+  return false
+
+/-- Return `true` iff `constName`'s parent type/namespace prefix is referenced anywhere in `ilean`. -/
+private def parentPrefixReferencedInIlean (ilean : Server.Ilean) (constName : String) : Bool :=
+  match (constName.splitOn ".").reverse with
+  | _ :: revParent =>
+    if revParent.isEmpty then false
+    else
+      let parentStr := String.intercalate "." revParent.reverse
+      let parentDot := parentStr ++ "."
+      Std.TreeMap.foldl (init := false) (fun acc ident _ =>
+        if acc then true
+        else
+          match ident with
+          | .const modName cName =>
+            let privPrefix := s!"_private.{modName}.0."
+            let userName :=
+              if cName.startsWith privPrefix then (cName.drop privPrefix.length).toString else cName
+            userName == parentStr || userName.startsWith parentDot
+          | .fvar _ _ => false) ilean.references
+  | [] => false
+
+/-- Collect byte edits for every component equal to `oldShort` in a dotted identifier slice
+    (starting at component `minIdx`, handling optional `«...»` guillemets). -/
+private def dottedComponentByteEdits (startByte : Nat) (slice oldShort newShort : String)
+    (minIdx : Nat := 0) : Array ByteEdit :=
+  let parts := slice.splitOn "."
+  let rec loop (idx offset : Nat) (rest : List String) (acc : Array ByteEdit) : Array ByteEdit :=
+    match rest with
+    | [] => acc
+    | seg :: tail =>
+      let segBytes := seg.utf8ByteSize
+      let acc' :=
+        if idx ≥ minIdx then
+          let stripped :=
+            if seg.startsWith "«" && seg.endsWith "»" && seg.length ≥ 2 then
+              ((seg.drop 1).dropEnd 1).toString
+            else seg
+          if stripped == oldShort then
+            let innerStart := if seg.startsWith "«" then offset + "«".utf8ByteSize else offset
+            let innerEnd := if seg.endsWith "»" then offset + segBytes - "»".utf8ByteSize else offset + segBytes
+            acc.push { startByte := innerStart, endByte := innerEnd, replacement := newShort }
+          else acc
+        else acc
+      loop (idx + 1) (offset + segBytes + 1) tail acc'
+  loop 0 startByte parts #[]
+
+/-- Collect byte edits on a quoted `openDecl` (`openSimple`, `openScoped`, `openOnly`, `openHiding`,
+    `openRenaming`) inside `` `(open ... in ...) `` or `` `(command| open ... in ...) ``. -/
+private def checkQuotedOpenDecl (environment : Environment) (source targetConst oldShort newShort : String)
+    (entryMod targetMod : String) (isPrivateTarget : Bool) (targetPartsLen : Nat)
+    (stack : ScopeStack) (opened : List OpenedScope) (openDecl : Syntax)
+    (acc : Array ByteEdit) : Array ByteEdit :=
+  let ok := openDecl.getKind
+  let checkNsId (curOpened : List OpenedScope) (idStx : Syntax) (cur : Array ByteEdit) : Array ByteEdit :=
+    match idStx with
+    | .ident (.original _ s _ e) _ _ _ =>
+      let slice := String.Pos.Raw.extract source s e
+      let compIdx? :=
+        match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst false with
+        | some idx => some idx
+        | none =>
+          if slice.startsWith "_root_." then none
+          else
+            let tParts := targetConst.splitOn "."
+            let sliceParts := slice.splitOn "."
+            let firstSeg := sliceParts.headD slice
+            curOpened.findSome? fun o =>
+              let allowed :=
+                match o.mode with
+                | .all => true
+                | .only _ => false
+                | .hiding names => !names.contains firstSeg
+              if !allowed then none
+              else
+                let full := o.nsParts ++ sliceParts
+                if tParts.isPrefixOf full && tParts.length > o.nsParts.length then
+                  some (tParts.length - 1 - o.nsParts.length)
+                else none
+      match compIdx? with
+      | some compIdx =>
+        match componentByteEdit? s.byteIdx slice compIdx oldShort newShort with
+        | some ed => cur.push ed
+        | none => cur
+      | none => cur
+    | _ => cur
+  let checkMembers (nsStx membersList : Syntax) (cur : Array ByteEdit) : Array ByteEdit :=
+    let cur1 := checkNsId opened nsStx cur
+    let nsBase? :=
+      match nsStx with
+      | .ident (.original _ s _ e) _ _ _ => some (String.Pos.Raw.extract source s e)
+      | _ => none
+    match nsBase? with
+    | none => cur1
+    | some nsStr =>
+      membersList.getArgs.foldl (init := cur1) fun c mStx =>
+        match mStx with
+        | .ident (.original _ ms _ me) _ _ _ =>
+          let mSlice := String.Pos.Raw.extract source ms me
+          let combined := nsStr ++ "." ++ mSlice
+          match resolveIdentInScope environment entryMod stack opened combined with
+          | some (resolvedPriv, full, pfxPartsLen) =>
+            let privMismatch :=
+              (full == targetConst || isPrivateTarget) &&
+              resolvedPriv != (isPrivateTarget && entryMod == targetMod)
+            if !privMismatch && (full == targetConst || full.startsWith (targetConst ++ ".")) then
+              let cleanNsStr :=
+                if nsStr.startsWith "_root_." then (nsStr.drop "_root_.".length).toString
+                else nsStr
+              let nsPartsLen :=
+                if nsStr == "_root_" then 0 else (cleanNsStr.splitOn ".").length
+              let offsetParts := pfxPartsLen + nsPartsLen
+              if targetPartsLen > offsetParts then
+                let compIdx := targetPartsLen - 1 - offsetParts
+                match componentByteEdit? ms.byteIdx mSlice compIdx oldShort newShort with
+                | some ed => c.push ed
+                | none => c
+              else c
+            else c
+          | none => c
+        | _ => c
+  if ok == ``Parser.Command.openSimple then
+    match openDecl.getArgs[0]? with
+    | some idList =>
+      (idList.getArgs.foldl (init := (opened, acc)) fun (curOpened, curAcc) idStx =>
+        let nextAcc := checkNsId curOpened idStx curAcc
+        let nextOpened := applyOpenDeclToOpened source stack curOpened
+          (Syntax.node .none ``Parser.Command.openSimple #[Syntax.node .none `null #[idStx]])
+        (nextOpened, nextAcc)).2
+    | none => acc
+  else if ok == ``Parser.Command.openScoped then
+    match openDecl.getArgs[1]? with
+    | some idList => idList.getArgs.foldl (init := acc) fun c idStx => checkNsId opened idStx c
+    | none => acc
+  else if ok == ``Parser.Command.openOnly || ok == ``Parser.Command.openHiding then
+    match openDecl.getArgs[0]?, openDecl.getArgs[2]? with
+    | some nsId, some mList => checkMembers nsId mList acc
+    | some nsId, none => checkNsId opened nsId acc
+    | _, _ => acc
+  else if ok == ``Parser.Command.openRenaming then
+    match openDecl.getArgs[0]?, openDecl.getArgs[2]? with
+    | some nsId, some renList =>
+      let oldIdents := renList.getArgs.filterMap fun item => item.getArgs[0]?
+      checkMembers nsId (Syntax.node .none `null oldIdents) acc
+    | some nsId, none => checkNsId opened nsId acc
+    | _, _ => acc
+  else acc
+
+/-- Collect qualified, scope-relative, single-backtick `quotedName`, struct-literal field, and
+    Environment/expansion-verified `.ctor` (`Term.dotIdent`), `($x).field` (`Term.proj`), and
+    `x.field` edits inside Lean syntax quotations `` `(...) `` and name quotations via cached AST. -/
+def collectSyntaxQuotationEdits (environment : Environment) (source filePath targetConst : String)
+    (oldShort newShort : String) (entryMod : String := "") (targetMod : String := "")
+    (isPrivateTarget : Bool := false) (importsTarget : Bool := true)
+    (batchGlobalRenames : Std.HashMap (Bool × String × String) String := {})
+    (isStructField : Bool := false)
+    (ileans : Array LoadedModuleIlean := #[])
+    (entryIlean? : Option Server.Ilean := none) : IO (Array ByteEdit) := do
+  if !source.contains '`' then
+    return #[]
+  let visibleTarget := importsTarget && (!isPrivateTarget || entryMod == targetMod)
+  let canMatchDot := visibleTarget && targetConst.contains '.'
+  let hasExactText := (source.splitOn targetConst).length > 1
+  let hasShortText := (source.splitOn oldShort).length > 1
+  let hasDotText := canMatchDot && source.contains '.' && hasShortText
+  let hasStructFieldText := isStructField && canMatchDot && source.contains '{' && hasShortText
+  let hasScopeRelText := importsTarget && (!isPrivateTarget || entryMod == targetMod) && hasShortText
+  if !hasExactText && !hasDotText && !hasStructFieldText && !hasScopeRelText then
+    return #[]
+  let fileMap := FileMap.ofString source
+  let cmds ← parseFileCommandsCached environment source filePath
+  let isPrivateInEntry (clean : Name) : Bool :=
+    environment.contains (Lean.mkPrivateNameCore entryMod.toName clean)
+  let isConstantOrSuffix (clean : Name) : Bool :=
+    environment.contains clean || isPrivateInEntry clean ||
+      match clean.components with
+      | head :: _ => head.toString.front.isUpper
+      | [] => false
+  let targetPartsLen := (targetConst.splitOn ".").length
+  let rec walkQuoted (inQuot skipDottedIdent skipMacroRuleLhs : Bool) (stack : ScopeStack)
+      (opened : List OpenedScope) (ascribedType? : Option Name)
+      (boundLocals : Std.HashSet String) (stx : Syntax)
+      (acc : Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind)) :
+      Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind) :=
+    match stx with
+    | .ident (.original _ startPos _ endPos) _ val _ =>
       if !inQuot then acc
       else
         let slice := String.Pos.Raw.extract source startPos endPos
-        let isExact := slice == targetConst
-        let isChild := slice.startsWith (targetConst ++ ".")
-        if isExact || isChild then
-          let targetPartsLen := (targetConst.splitOn ".").length
-          let compIdx? :=
-            if isExact then
-              let partsLen := (slice.splitOn ".").length
-              if partsLen > 0 then some (partsLen - 1) else none
-            else if targetPartsLen > 0 then some (targetPartsLen - 1)
-            else none
-          match compIdx? with
-          | some compIdx =>
-            match componentByteEdit? startPos.byteIdx slice compIdx oldShort newShort with
-            | some edit => acc.push edit
+        let firstSeg := (slice.splitOn ".").headD slice
+        let isLocalHead := !slice.startsWith "_root_." && boundLocals.contains firstSeg
+        let isTopLevelShadowed := !targetConst.contains '.' && (skipDottedIdent || boundLocals.contains targetConst)
+        -- Resolve in `(stack, opened)` first so enclosing/opened namespace shadowing is always respected.
+        let scopeResolved :=
+          if !hasScopeRelText || skipDottedIdent || isLocalHead then none
+          else resolveIdentInScope environment entryMod stack opened slice
+        match scopeResolved with
+        | some (resolvedPriv, full, pfxPartsLen) =>
+          let privMismatch :=
+            (full == targetConst || isPrivateTarget) &&
+            resolvedPriv != (isPrivateTarget && entryMod == targetMod)
+          if !privMismatch && (full == targetConst || full.startsWith (targetConst ++ ".")) then
+            let rootOff := if slice.startsWith "_root_." then 1 else 0
+            if targetPartsLen > pfxPartsLen then
+              let compIdx := rootOff + (targetPartsLen - 1 - pfxPartsLen)
+              match componentByteEdit? startPos.byteIdx slice compIdx oldShort newShort with
+              | some edit => (acc.1.push edit, acc.2)
+              | none => acc
+            else acc
+          else acc
+        | none =>
+          -- Fallback for pure-namespace prefixes (not constants in `environment`) or dotted non-constants (`x.field`).
+          let isExact := slice == targetConst
+          let isChild := slice.startsWith (targetConst ++ ".")
+          if visibleTarget && !isLocalHead && !isTopLevelShadowed && (isExact || isChild) then
+            let compIdx? :=
+              if isExact then
+                let partsLen := (slice.splitOn ".").length
+                if partsLen > 0 then some (partsLen - 1) else none
+              else if targetPartsLen > 0 then some (targetPartsLen - 1)
+              else none
+            match compIdx? with
+            | some compIdx =>
+              match componentByteEdit? startPos.byteIdx slice compIdx oldShort newShort with
+              | some edit => (acc.1.push edit, acc.2)
+              | none => acc
             | none => acc
-          | none => acc
-        else acc
+          else if hasDotText && !skipDottedIdent then
+            let clean := val.eraseMacroScopes
+            match clean with
+            | .str parent _ =>
+              if parent != .anonymous && (isLocalHead || !(isConstantOrSuffix clean)) then
+                let hits := dottedComponentByteEdits startPos.byteIdx slice oldShort newShort (minIdx := 1)
+                let line := (fileMap.toPosition startPos).line
+                (acc.1, hits.foldl (fun a e => a.push (e, line, .proj none)) acc.2)
+              else acc
+            | _ => acc
+          else acc
     | .node _ kind args =>
-      if kind == ``Parser.Term.dynamicQuot then
-        if h : 3 < args.size then
-          walkQuoted true (args[3]'h) acc
+      if kind == ``Parser.Term.quotedName then
+        if visibleTarget && targetConst.contains '.' then
+          let atom? := args[0]?.bind fun n =>
+            if n.getKind == `name then n.getArgs[0]? else none
+          match atom? with
+          | some (Syntax.atom (.original _ startPos _ _) rawAtom) =>
+            if rawAtom.startsWith "`" then
+              let slice := (rawAtom.drop 1).toString
+              let sliceStart := startPos.byteIdx + 1
+              let isExact := slice == targetConst
+              let isChild := slice.startsWith (targetConst ++ ".")
+              if isExact || isChild then
+                let compIdx? :=
+                  if isExact then
+                    let partsLen := (slice.splitOn ".").length
+                    if partsLen > 0 then some (partsLen - 1) else none
+                  else if targetPartsLen > 0 then some (targetPartsLen - 1)
+                  else none
+                match compIdx? with
+                | some compIdx =>
+                  match componentByteEdit? sliceStart slice compIdx oldShort newShort with
+                  | some edit => (acc.1.push edit, acc.2)
+                  | none => acc
+                | none => acc
+              else acc
+            else acc
+          | _ => acc
         else acc
+      else if kind == ``Parser.Term.dynamicQuot then
+        if h : 3 < args.size then
+          walkQuoted true false false stack opened none {} (args[3]'h) acc
+        else acc
+      else if !inQuot && (kind == ``Parser.Command.macro_rules || kind == ``Parser.Command.elab_rules) then
+        args.attach.foldl (fun current ⟨child, _⟩ =>
+          walkQuoted false skipDottedIdent true stack opened none boundLocals child current) acc
+      else if !inQuot && skipMacroRuleLhs && kind == ``Parser.Term.matchAlt then
+        -- Skip ONLY `macro_rules` / `elab_rules` top-level syntax-pattern LHS (`args[1]`).
+        if h3 : 3 < args.size then
+          walkQuoted false skipDottedIdent false stack opened none boundLocals (args[3]'h3) acc
+        else acc
+      else if kind == ``Parser.Term.open || kind == ``Parser.Tactic.open ||
+          (kind == ``Parser.Command.in &&
+            (args[0]?.map (fun h => h.getKind == ``Parser.Command.open || h.getKind == ``Parser.Command.namespace) |>.getD false)) then
+        let isCmdIn := kind == ``Parser.Command.in
+        let openDecl? : Option Syntax :=
+          if isCmdIn then
+            args[0]?.bind fun h => if h.getKind == ``Parser.Command.open then h.getArgs[1]? else none
+          else args[1]?
+        let nextStack :=
+          if isCmdIn then
+            match args[0]? with
+            | some h => if h.getKind == ``Parser.Command.namespace then stepNamespaceStack source stack h else stack
+            | none => stack
+          else stack
+        let accWithOpenDecl :=
+          if !inQuot || !visibleTarget then acc
+          else
+            match openDecl? with
+            | some openDecl =>
+              (checkQuotedOpenDecl environment source targetConst oldShort newShort entryMod targetMod
+                isPrivateTarget targetPartsLen stack opened openDecl acc.1, acc.2)
+            | none =>
+              if isCmdIn then
+                match args[0]? with
+                | some h =>
+                  if h.getKind == ``Parser.Command.namespace then
+                    match h.getArgs[1]? with
+                    | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                      let slice := String.Pos.Raw.extract source s e
+                      match findNamespaceComponentIdx? (activeNamespaceParts stack) slice targetConst true with
+                      | some compIdx =>
+                        match componentByteEdit? s.byteIdx slice compIdx oldShort newShort with
+                        | some ed => (acc.1.push ed, acc.2)
+                        | none => acc
+                      | none => acc
+                    | _ => acc
+                  else acc
+                | none => acc
+              else acc
+        let nextOpened :=
+          match openDecl? with
+          | some openDecl => applyOpenDeclToOpened source nextStack opened openDecl
+          | none => opened
+        if isCmdIn then
+          if h2 : 2 < args.size then
+            walkQuoted inQuot skipDottedIdent false nextStack nextOpened none boundLocals (args[2]'h2) accWithOpenDecl
+          else accWithOpenDecl
+        else if h3 : 3 < args.size then
+          walkQuoted inQuot skipDottedIdent false nextStack nextOpened none boundLocals (args[3]'h3) accWithOpenDecl
+        else accWithOpenDecl
       else
         let nowInQuot :=
           if syntaxIsAntiquot stx then false
           else inQuot || syntaxIsQuot stx
-        args.attach.foldl (fun current ⟨child, _⟩ => walkQuoted nowInQuot child current) acc
+        let nextLocals := if nowInQuot != inQuot then {} else boundLocals
+        let nextSkipMacroLhs :=
+          if skipMacroRuleLhs && (kind == ``Parser.Term.matchAlts || kind == `null) then true else false
+        let nextSkipDotted :=
+          skipDottedIdent ||
+          kind == ``Parser.Command.declId ||
+          kind == ``Parser.Command.namespace ||
+          kind == ``Parser.Command.open ||
+          kind == ``Parser.Command.section ||
+          kind == ``Parser.Command.end ||
+          kind == ``Parser.Command.export ||
+          kind == ``Parser.Command.attribute ||
+          kind == ``Parser.Module.import ||
+          kind == ``Parser.Term.doubleQuotedName
+        if nowInQuot && kind == ``Parser.Term.typeAscription then
+          let innerAscribed? :=
+            args[3]?.bind fun tyNode => extractAscribedTypeName? environment entryMod stack opened source tyNode
+          let acc1 :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened innerAscribed? nextLocals (args[1]'h1) acc
+            else acc
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc1
+          else acc1
+        else if nowInQuot && kind == ``Parser.Term.paren then
+          if h1 : 1 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened ascribedType? nextLocals (args[1]'h1) acc
+          else acc
+        else if nowInQuot && (kind == ``Parser.Term.explicitBinder || kind == ``Parser.Term.implicitBinder ||
+            kind == ``Parser.Term.strictImplicitBinder) then
+          -- Skip binder variable name list (`args[1]`), walk only type annotation (`args[2]`) and default (`args[3]`).
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+            else acc
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc2
+          else acc2
+        else if nowInQuot && kind == `Lean.bracketedExplicitBinders then
+          -- `bracketedExplicitBinders`: [0]="(", [1]=idList (skip!), [2]=":", [3]=type, [4]=")".
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc
+          else acc
+        else if nowInQuot && kind == `Lean.unbracketedExplicitBinders then
+          -- `unbracketedExplicitBinders`: [0]=idList (skip!), [1]=optType.
+          if h1 : 1 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc
+          else acc
+        else if nowInQuot && kind == `«term∃_,_» then
+          -- `∃ binders, body`: [0]="∃", [1]=explicitBinders, [2]=",", [3]=body.
+          let (bodyLocals, acc1) :=
+            if h1 : 1 < args.size then
+              match hEb : args[1]'h1 with
+              | .node _ _ ebArgs =>
+                have h1Lt : sizeOf (args[1]'h1) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h1)
+                if heb0 : 0 < ebArgs.size then
+                  match hBl : ebArgs[0]'heb0 with
+                  | .node _ bk bList =>
+                    if bk == `null then
+                      -- Progressive accumulation across consecutive `bracketedExplicitBinders`.
+                      bList.attach.foldl (init := (nextLocals, acc)) fun (curLocs, curAcc) ⟨b, hMem⟩ =>
+                        have : sizeOf b < sizeOf args := by
+                          have hb := Array.sizeOf_lt_of_mem hMem
+                          have h0 := Array.sizeOf_lt_of_mem (Array.getElem_mem heb0)
+                          rw [hEb] at h1Lt
+                          rw [hBl] at h0
+                          simp only [Syntax.node.sizeOf_spec] at h1Lt h0
+                          omega
+                        let nextA := walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs b curAcc
+                        (collectBinderNames source b curLocs, nextA)
+                    else
+                      let nextA := walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc
+                      (collectBinderNames source (args[1]'h1) nextLocals, nextA)
+                  | _ => (nextLocals, acc)
+                else (nextLocals, acc)
+              | _ => (nextLocals, acc)
+            else (nextLocals, acc)
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (args[3]'h3) acc1
+          else acc1
+        else if nowInQuot && (kind == `Lean.«term∃__,_» || kind == `Lean.«term∀__,_») then
+          -- `∃ x < n, body` / `∀ x ∈ xs, body`: [0]="∃"/"∀", [1]=binderIdent (skip!), [2]=binderPred, [3]=",", [4]=body.
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+            else acc
+          let bodyLocals :=
+            match args[1]? with
+            | some idStx => collectBinderNames source idStx nextLocals
+            | none => nextLocals
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && kind == `«term{_:_//_}» then
+          -- `{ x : T // P }`: [0]="{", [1]=ident (skip!), [2]=optType, [3]="//", [4]=body, [5]="}".
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+            else acc
+          let bodyLocals :=
+            match args[1]? with
+            | some idStx => collectBinderNames source idStx nextLocals
+            | none => nextLocals
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && kind == ``Parser.Term.instBinder then
+          -- `instBinder`: [0]="[", [1]=optName (skip!), [2]=type, [3]="]".
+          if h2 : 2 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+          else acc
+        else if nowInQuot && kind == ``Parser.Term.depArrow then
+          -- `depArrow`: [0]=bracketedBinder, [1]="→", [2]=body.
+          let acc0 :=
+            if h0 : 0 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[0]'h0) acc
+            else acc
+          let bodyLocals :=
+            match args[0]? with
+            | some b => collectBinderNames source b nextLocals
+            | none => nextLocals
+          if h2 : 2 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (args[2]'h2) acc0
+          else acc0
+        else if nowInQuot && kind == ``Parser.Term.fun then
+          match args[1]? with
+          | some inner =>
+            if inner.getKind == ``Parser.Term.basicFun then
+              -- `basicFun`: [0]=binders, [1]=optType, [2]="=>", [3]=body.
+              -- Walk each binder with outer locals (accumulating progressively) and body with all binders.
+              if h1 : 1 < args.size then
+                match hBf : args[1]'h1 with
+                | .node _ _ bfArgs =>
+                  have h1Lt : sizeOf (args[1]'h1) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h1)
+                  let (bodyLocals, accAfterBinders) :=
+                    if hb0 : 0 < bfArgs.size then
+                      match hBs : bfArgs[0]'hb0 with
+                      | .node _ _ bList =>
+                        bList.attach.foldl (init := (nextLocals, acc)) fun (curLocs, curAcc) ⟨b, hMem⟩ =>
+                          have hbLt : sizeOf b < sizeOf args := by
+                            have hb := Array.sizeOf_lt_of_mem hMem
+                            have h0 := Array.sizeOf_lt_of_mem (Array.getElem_mem hb0)
+                            rw [hBf] at h1Lt
+                            rw [hBs] at h0
+                            simp only [Syntax.node.sizeOf_spec] at h1Lt h0
+                            omega
+                          let isSimpleMultiVar (s : Syntax) : Bool :=
+                            let isVarOrHole (n : Syntax) : Bool :=
+                              match n with
+                              | .ident (.original _ sp _ ep) _ _ _ =>
+                                !(String.Pos.Raw.extract source sp ep).contains '.'
+                              | _ => n.getKind == ``Parser.Term.hole
+                            if isVarOrHole s then true
+                            else if s.getKind == ``Parser.Term.app then
+                              match s.getArgs[0]?, s.getArgs[1]? with
+                              | some fn, some argList => isVarOrHole fn && argList.getArgs.all isVarOrHole
+                              | _, _ => false
+                            else false
+                          let isSimpleTypedBinder :=
+                            b.getKind == ``Parser.Term.typeAscription &&
+                            (b.getArgs[1]?.map isSimpleMultiVar |>.getD false)
+                          let nextA :=
+                            if b.getKind == ``Parser.Term.typeAscription then
+                              match b with
+                              | .node _ _ taArgs =>
+                                let aPat :=
+                                  if isSimpleTypedBinder then curAcc
+                                  else if ht1 : 1 < taArgs.size then
+                                    have : sizeOf (taArgs[1]'ht1) < sizeOf args := by
+                                      have ht := Array.sizeOf_lt_of_mem (Array.getElem_mem ht1)
+                                      simp only [Syntax.node.sizeOf_spec] at hbLt
+                                      omega
+                                    let pLocs := collectBinderNames source (taArgs[1]'ht1) curLocs (some (environment, entryMod, stack, opened))
+                                    let pAscribed? := taArgs[3]?.bind fun tyNode =>
+                                      extractAscribedTypeName? environment entryMod stack opened source tyNode
+                                    walkQuoted nowInQuot nextSkipDotted false stack opened pAscribed? pLocs (taArgs[1]'ht1) curAcc
+                                  else curAcc
+                                if ht3 : 3 < taArgs.size then
+                                  have : sizeOf (taArgs[3]'ht3) < sizeOf args := by
+                                    have ht := Array.sizeOf_lt_of_mem (Array.getElem_mem ht3)
+                                    simp only [Syntax.node.sizeOf_spec] at hbLt
+                                    omega
+                                  walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs (taArgs[3]'ht3) aPat
+                                else aPat
+                              | _ => curAcc
+                            else if b.isIdent then curAcc
+                            else
+                              let bk := b.getKind
+                              let isBracketed :=
+                                bk == ``Parser.Term.explicitBinder || bk == ``Parser.Term.implicitBinder ||
+                                bk == ``Parser.Term.strictImplicitBinder || bk == ``Parser.Term.instBinder
+                              let bWalkLocs :=
+                                if isBracketed then curLocs
+                                else collectBinderNames source b curLocs (some (environment, entryMod, stack, opened))
+                              walkQuoted nowInQuot nextSkipDotted false stack opened none bWalkLocs b curAcc
+                          (collectBinderNames source b curLocs (if isSimpleTypedBinder || b.isIdent then none else some (environment, entryMod, stack, opened)), nextA)
+                      | _ => (nextLocals, acc)
+                    else (nextLocals, acc)
+                  let accAfterTy :=
+                    if hb1 : 1 < bfArgs.size then
+                      have : sizeOf (bfArgs[1]'hb1) < sizeOf args := by
+                        have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hb1)
+                        rw [hBf] at h1Lt
+                        simp only [Syntax.node.sizeOf_spec] at h1Lt
+                        omega
+                      walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (bfArgs[1]'hb1) accAfterBinders
+                    else accAfterBinders
+                  if hb3 : 3 < bfArgs.size then
+                    have : sizeOf (bfArgs[3]'hb3) < sizeOf args := by
+                      have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hb3)
+                      rw [hBf] at h1Lt
+                      simp only [Syntax.node.sizeOf_spec] at h1Lt
+                      omega
+                    walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (bfArgs[3]'hb3) accAfterTy
+                  else accAfterTy
+                | _ => acc
+              else acc
+            else
+              args.attach.foldl (fun current ⟨child, _⟩ =>
+                walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals child current) acc
+          | none => acc
+        else if nowInQuot && kind == ``Parser.Term.forall then
+          -- `forall`: [0]="∀", [1]=binders, [2]=optType, [3]=",", [4]=body.
+          let (bodyLocals, accAfterBinders) :=
+            if h1 : 1 < args.size then
+              match hBs : args[1]'h1 with
+              | .node _ _ bList =>
+                have h1Lt : sizeOf (args[1]'h1) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h1)
+                bList.attach.foldl (init := (nextLocals, acc)) fun (curLocs, curAcc) ⟨b, hMem⟩ =>
+                  have : sizeOf b < sizeOf args := by
+                    have hb := Array.sizeOf_lt_of_mem hMem
+                    rw [hBs] at h1Lt
+                    simp only [Syntax.node.sizeOf_spec] at h1Lt
+                    omega
+                  let nextA :=
+                    if b.isIdent then curAcc
+                    else walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs b curAcc
+                  (collectBinderNames source b curLocs, nextA)
+              | _ => (nextLocals, acc)
+            else (nextLocals, acc)
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) accAfterBinders
+            else accAfterBinders
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && kind == ``Parser.Term.letIdDecl then
+          -- `letIdDecl`: [0]=letId (skip!), [1]=param binders, [2]=optType, [3]=":=", [4]=val.
+          let (rhsLocals, acc1) :=
+            if h1 : 1 < args.size then
+              match hBs : args[1]'h1 with
+              | .node _ _ bList =>
+                have h1Lt : sizeOf (args[1]'h1) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h1)
+                bList.attach.foldl (init := (nextLocals, acc)) fun (curLocs, curAcc) ⟨b, hMem⟩ =>
+                  have : sizeOf b < sizeOf args := by
+                    have hb := Array.sizeOf_lt_of_mem hMem
+                    rw [hBs] at h1Lt
+                    simp only [Syntax.node.sizeOf_spec] at h1Lt
+                    omega
+                  let nextA :=
+                    if b.isIdent then curAcc
+                    else walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs b curAcc
+                  (collectBinderNames source b curLocs, nextA)
+              | _ => (nextLocals, acc)
+            else (nextLocals, acc)
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none rhsLocals (args[2]'h2) acc1
+            else acc1
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none rhsLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && kind == `choice then
+          -- Never walk multiple parser-ambiguity alternatives of the same byte range (e.g. `{ foo }`).
+          let structIdx? := (List.range args.size).find? fun i =>
+            if h : i < args.size then (args[i]'h).getKind == ``Parser.Term.structInst else false
+          let nonStructIdx? := (List.range args.size).find? fun i =>
+            if h : i < args.size then (args[i]'h).getKind != ``Parser.Term.structInst else false
+          let isStructChoice :=
+            isStructField || (ascribedType?.map (Lean.isStructure environment) |>.getD false)
+          let chosenIdx? := if isStructChoice then structIdx?.orElse (fun _ => nonStructIdx?) else nonStructIdx?.orElse (fun _ => structIdx?)
+          match chosenIdx? with
+          | some idx =>
+            if h : idx < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened ascribedType? nextLocals (args[idx]'h) acc
+            else acc
+          | none => acc
+        else if nowInQuot && kind == ``Parser.Term.letPatDecl then
+          -- `letPatDecl`: [0]=pat, [1]=[], [2]=optType, [3]=":=", [4]=val.
+          let patLocals :=
+            match args[0]? with
+            | some pat => collectBinderNames source pat nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          let acc0 :=
+            if h0 : 0 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[0]'h0) acc
+            else acc
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc0
+            else acc0
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && kind == ``Parser.Term.doIdDecl then
+          -- `doIdDecl`: [0]=ident (skip!), [1]=optType, [2]="←", [3]=rhs.
+          let acc1 :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc
+            else acc
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc1
+          else acc1
+        else if nowInQuot && kind == ``Parser.Term.namedArgument then
+          -- `namedArgument`: [0]="(", [1]=argName (skip!), [2]=":=", [3]=val, [4]=")".
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc
+          else acc
+        else if nowInQuot && kind == ``Parser.Term.doPatDecl then
+          -- `doPatDecl`: [0]=pat, [1]=optType, [2]="←", [3]=rhs, [4]=optFallback(["|", fallback, optCont]).
+          let patLocals :=
+            match args[0]? with
+            | some pat => collectBinderNames source pat nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          let acc0 :=
+            if h0 : 0 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[0]'h0) acc
+            else acc
+          let acc1 :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc0
+            else acc0
+          let acc3 :=
+            if h3 : 3 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc1
+            else acc1
+          if h4 : 4 < args.size then
+            match hFb : args[4]'h4 with
+            | .node _ _ fbArgs =>
+              have h4Lt : sizeOf (args[4]'h4) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h4)
+              let accFb :=
+                if hf1 : 1 < fbArgs.size then
+                  have : sizeOf (fbArgs[1]'hf1) < sizeOf args := by
+                    have h1 := Array.sizeOf_lt_of_mem (Array.getElem_mem hf1)
+                    rw [hFb] at h4Lt
+                    simp only [Syntax.node.sizeOf_spec] at h4Lt
+                    omega
+                  walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (fbArgs[1]'hf1) acc3
+                else acc3
+              if hf2 : 2 < fbArgs.size then
+                have : sizeOf (fbArgs[2]'hf2) < sizeOf args := by
+                  have h2 := Array.sizeOf_lt_of_mem (Array.getElem_mem hf2)
+                  rw [hFb] at h4Lt
+                  simp only [Syntax.node.sizeOf_spec] at h4Lt
+                  omega
+                walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (fbArgs[2]'hf2) accFb
+              else accFb
+            | _ => acc3
+          else acc3
+        else if nowInQuot && (kind == ``Parser.Term.doFor || kind == ``Parser.Term.termFor) then
+          -- `doFor`: [0]="for", [1]=doForDecl*, [2]=opt, [3]=opt, [4]="do", [5]=body (binders scoped ONLY to body).
+          let loopLocals :=
+            match args[1]? with
+            | some decls => collectBinderNames source decls nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          let accAfterDecls :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc
+            else acc
+          let accAfterInv :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none loopLocals (args[2]'h2) accAfterDecls
+            else accAfterDecls
+          let accAfterDec :=
+            if h3 : 3 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none loopLocals (args[3]'h3) accAfterInv
+            else accAfterInv
+          if h5 : 5 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none loopLocals (args[5]'h5) accAfterDec
+          else accAfterDec
+        else if nowInQuot && kind == ``Parser.Term.doForDecl then
+          -- `doForDecl`: [0]=opt(h :), [1]=binder pat, [2]="in", [3]=collection expr.
+          let patLocals :=
+            let locs0 :=
+              match args[0]? with
+              | some optH => collectBinderNames source optH nextLocals
+              | none => nextLocals
+            match args[1]? with
+            | some pat => collectBinderNames source pat locs0 (some (environment, entryMod, stack, opened))
+            | none => locs0
+          let acc1 :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[1]'h1) acc
+            else acc
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc1
+          else acc1
+        else if nowInQuot && kind == ``Parser.Term.letEqnsDecl then
+          -- `letEqnsDecl`: [0]=letId (skip!), [1]=param binders, [2]=optType, [3]=matchAlts.
+          let (rhsLocals, acc1) :=
+            if h1 : 1 < args.size then
+              match hBs : args[1]'h1 with
+              | .node _ _ bList =>
+                have h1Lt : sizeOf (args[1]'h1) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h1)
+                bList.attach.foldl (init := (nextLocals, acc)) fun (curLocs, curAcc) ⟨b, hMem⟩ =>
+                  have : sizeOf b < sizeOf args := by
+                    have hb := Array.sizeOf_lt_of_mem hMem
+                    rw [hBs] at h1Lt
+                    simp only [Syntax.node.sizeOf_spec] at h1Lt
+                    omega
+                  let nextA :=
+                    if b.isIdent then curAcc
+                    else walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs b curAcc
+                  (collectBinderNames source b curLocs, nextA)
+              | _ => (nextLocals, acc)
+            else (nextLocals, acc)
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none rhsLocals (args[2]'h2) acc1
+            else acc1
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none rhsLocals (args[3]'h3) acc2
+          else acc2
+        else if nowInQuot && kind == `termIfLet then
+          -- `termIfLet`: [0]="if", [1]="let", [2]=pat, [3]=":=", [4]=discr, [5]="then", [6]=thenBr, [7]="else", [8]=elseBr.
+          let patLocals :=
+            match args[2]? with
+            | some pat => collectBinderNames source pat nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[2]'h2) acc
+            else acc
+          let acc4 :=
+            if h4 : 4 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[4]'h4) acc2
+            else acc2
+          let acc6 :=
+            if h6 : 6 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[6]'h6) acc4
+            else acc4
+          if h8 : 8 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[8]'h8) acc6
+          else acc6
+        else if nowInQuot && kind == `termDepIfThenElse then
+          -- `termDepIfThenElse`: [0]="if", [1]=binderIdent(h), [2]=":", [3]=cond, [4]="then", [5]=thenBr, [6]="else", [7]=elseBr.
+          let brLocals :=
+            match args[1]? with
+            | some hId => collectBinderNames source hId nextLocals
+            | none => nextLocals
+          let acc3 :=
+            if h3 : 3 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[3]'h3) acc
+            else acc
+          let acc5 :=
+            if h5 : 5 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none brLocals (args[5]'h5) acc3
+            else acc3
+          if h7 : 7 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none brLocals (args[7]'h7) acc5
+          else acc5
+        else if nowInQuot && kind == ``Parser.Term.doIf then
+          -- `doIf`: [0]="if", [1]=doIfLet/doIfProp/cond, [2]="then", [3]=thenSeq, [4]=elseIfs, [5]=elseBr.
+          let (thenLocals, elseLocals, acc1) :=
+            if h1 : 1 < args.size then
+              match hCond : args[1]'h1 with
+              | .node _ ck cArgs =>
+                have h1Lt : sizeOf (args[1]'h1) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h1)
+                if ck == ``Parser.Term.doIfLet then
+                  -- `doIfLet`: [0]="let", [1]=pat, [2]=doIfLetPure/Bind(discr).
+                  let pLocs :=
+                    match cArgs[1]? with
+                    | some pat => collectBinderNames source pat nextLocals (some (environment, entryMod, stack, opened))
+                    | none => nextLocals
+                  let aPat :=
+                    if hc1 : 1 < cArgs.size then
+                      have : sizeOf (cArgs[1]'hc1) < sizeOf args := by
+                        have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hc1)
+                        rw [hCond] at h1Lt
+                        simp only [Syntax.node.sizeOf_spec] at h1Lt
+                        omega
+                      walkQuoted nowInQuot nextSkipDotted false stack opened none pLocs (cArgs[1]'hc1) acc
+                    else acc
+                  let aDiscr :=
+                    if hc2 : 2 < cArgs.size then
+                      have : sizeOf (cArgs[2]'hc2) < sizeOf args := by
+                        have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hc2)
+                        rw [hCond] at h1Lt
+                        simp only [Syntax.node.sizeOf_spec] at h1Lt
+                        omega
+                      walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (cArgs[2]'hc2) aPat
+                    else aPat
+                  (pLocs, nextLocals, aDiscr)
+                else if ck == ``Parser.Term.doIfProp then
+                  -- `doIfProp`: [0]=opt(h :), [1]=cond (`h` is bound in BOTH `then` and `else`).
+                  let pLocs :=
+                    match cArgs[0]? with
+                    | some optH => collectBinderNames source optH nextLocals
+                    | none => nextLocals
+                  let aCond :=
+                    if hc1 : 1 < cArgs.size then
+                      have : sizeOf (cArgs[1]'hc1) < sizeOf args := by
+                        have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hc1)
+                        rw [hCond] at h1Lt
+                        simp only [Syntax.node.sizeOf_spec] at h1Lt
+                        omega
+                      walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (cArgs[1]'hc1) acc
+                    else acc
+                  (pLocs, pLocs, aCond)
+                else
+                  (nextLocals, nextLocals, walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc)
+              | _ => (nextLocals, nextLocals, walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) acc)
+            else (nextLocals, nextLocals, acc)
+          let acc3 :=
+            if h3 : 3 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none thenLocals (args[3]'h3) acc1
+            else acc1
+          let (finalElseLocals, acc4) :=
+            if h4 : 4 < args.size then
+              match hEl : args[4]'h4 with
+              | .node _ _ elseIfNodes =>
+                have h4Lt : sizeOf (args[4]'h4) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem h4)
+                elseIfNodes.attach.foldl (init := (elseLocals, acc3)) fun (curElseLocs, curAcc) ⟨ei, hMem⟩ =>
+                  have hEiLt : sizeOf ei < sizeOf args := by
+                    have h := Array.sizeOf_lt_of_mem hMem
+                    rw [hEl] at h4Lt
+                    simp only [Syntax.node.sizeOf_spec] at h4Lt
+                    omega
+                  match hEi : ei with
+                  | .node _ _ eiArgs =>
+                    -- `else if` item: [0]=group("else","if"), [1]=doIfLet/doIfProp/cond, [2]="then", [3]=thenSeq.
+                    let (eiThenLocs, nextElseLocs, accEiCond) :=
+                      if hei1 : 1 < eiArgs.size then
+                        match hEc : eiArgs[1]'hei1 with
+                        | .node _ eck ecArgs =>
+                          have hEcLt : sizeOf (eiArgs[1]'hei1) < sizeOf args := by
+                            have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hei1)
+                            simp only [Syntax.node.sizeOf_spec] at hEiLt
+                            omega
+                          if eck == ``Parser.Term.doIfLet then
+                            let pLocs :=
+                              match ecArgs[1]? with
+                              | some pat => collectBinderNames source pat curElseLocs (some (environment, entryMod, stack, opened))
+                              | none => curElseLocs
+                            let aP :=
+                              if hec1 : 1 < ecArgs.size then
+                                have : sizeOf (ecArgs[1]'hec1) < sizeOf args := by
+                                  have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hec1)
+                                  rw [hEc] at hEcLt
+                                  simp only [Syntax.node.sizeOf_spec] at hEcLt
+                                  omega
+                                walkQuoted nowInQuot nextSkipDotted false stack opened none pLocs (ecArgs[1]'hec1) curAcc
+                              else curAcc
+                            let aD :=
+                              if hec2 : 2 < ecArgs.size then
+                                have : sizeOf (ecArgs[2]'hec2) < sizeOf args := by
+                                  have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hec2)
+                                  rw [hEc] at hEcLt
+                                  simp only [Syntax.node.sizeOf_spec] at hEcLt
+                                  omega
+                                walkQuoted nowInQuot nextSkipDotted false stack opened none curElseLocs (ecArgs[2]'hec2) aP
+                              else aP
+                            (pLocs, curElseLocs, aD)
+                          else if eck == ``Parser.Term.doIfProp then
+                            let pLocs :=
+                              match ecArgs[0]? with
+                              | some optH => collectBinderNames source optH curElseLocs
+                              | none => curElseLocs
+                            let aC :=
+                              if hec1 : 1 < ecArgs.size then
+                                have : sizeOf (ecArgs[1]'hec1) < sizeOf args := by
+                                  have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hec1)
+                                  rw [hEc] at hEcLt
+                                  simp only [Syntax.node.sizeOf_spec] at hEcLt
+                                  omega
+                                walkQuoted nowInQuot nextSkipDotted false stack opened none curElseLocs (ecArgs[1]'hec1) curAcc
+                              else curAcc
+                            (pLocs, pLocs, aC)
+                          else
+                            (curElseLocs, curElseLocs, walkQuoted nowInQuot nextSkipDotted false stack opened none curElseLocs (eiArgs[1]'hei1) curAcc)
+                        | _ =>
+                          have : sizeOf (eiArgs[1]'hei1) < sizeOf args := by
+                            have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hei1)
+                            simp only [Syntax.node.sizeOf_spec] at hEiLt
+                            omega
+                          (curElseLocs, curElseLocs, walkQuoted nowInQuot nextSkipDotted false stack opened none curElseLocs (eiArgs[1]'hei1) curAcc)
+                      else (curElseLocs, curElseLocs, curAcc)
+                    let accAfterThen :=
+                      if hei3 : 3 < eiArgs.size then
+                        have : sizeOf (eiArgs[3]'hei3) < sizeOf args := by
+                          have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hei3)
+                          simp only [Syntax.node.sizeOf_spec] at hEiLt
+                          omega
+                        walkQuoted nowInQuot nextSkipDotted false stack opened none eiThenLocs (eiArgs[3]'hei3) accEiCond
+                      else accEiCond
+                    (nextElseLocs, accAfterThen)
+                  | _ => (curElseLocs, curAcc)
+              | _ => (elseLocals, acc3)
+            else (elseLocals, acc3)
+          if h5 : 5 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none finalElseLocals (args[5]'h5) acc4
+          else acc4
+        else if nowInQuot && kind == ``Parser.Term.doLetElse then
+          -- `doLetElse`: [0]="let", [1]=optMut, [2]=letConfig, [3]=pat, [4]=":=", [5]=rhs, [6]="|", [7]=fallback, [8]=optDoSeq.
+          let patLocals :=
+            match args[3]? with
+            | some pat => collectBinderNames source pat nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          let acc3 :=
+            if h3 : 3 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[3]'h3) acc
+            else acc
+          let acc5 :=
+            if h5 : 5 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[5]'h5) acc3
+            else acc3
+          let acc7 :=
+            if h7 : 7 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[7]'h7) acc5
+            else acc5
+          if h8 : 8 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none patLocals (args[8]'h8) acc7
+          else acc7
+        else if nowInQuot && (kind == ``Parser.Term.let || kind == ``Parser.Term.have ||
+            kind == ``Parser.Term.letI || kind == ``Parser.Term.haveI) then
+          -- `Parser.Term.let` / `have`: [0]="let"/"have", [1]=letConfig, [2]=letDecl, [3]=";", [4]=body.
+          let accAfterDecl :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+            else acc
+          let bodyLocals :=
+            match args[2]? with
+            | some letDecl => collectBinderNames source letDecl nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none bodyLocals (args[4]'h4) accAfterDecl
+          else accAfterDecl
+        else if nowInQuot && kind == ``Parser.Term.doCatch then
+          -- `doCatch`: [0]="catch", [1]=ident (skip!), [2]=optType, [3]="=>", [4]=doSeq.
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+            else acc
+          let catchLocals :=
+            match args[1]? with
+            | some idStx => collectBinderNames source idStx nextLocals
+            | none => nextLocals
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none catchLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && (kind == ``Parser.Term.match || kind == ``Parser.Term.doMatch) then
+          -- `match`: [0]="match", [1]=optGen, [2]=optMotive, [3]=matchDiscr*, [4]="with", [5]=matchAlts.
+          -- `doMatch`: [0]="match", [1]=optSlot, [2]=optGen, [3]=optMotive, [4]=matchDiscr*, [5]="with", [6]=matchAlts.
+          let walkMatch (genIdx motiveIdx discrIdx altsIdx : Nat) :=
+            let acc1 :=
+              if hg : genIdx < args.size then
+                have : sizeOf (args[genIdx]'hg) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem hg)
+                walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[genIdx]'hg) acc
+              else acc
+            let acc2 :=
+              if hm : motiveIdx < args.size then
+                have : sizeOf (args[motiveIdx]'hm) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem hm)
+                walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[motiveIdx]'hm) acc1
+              else acc1
+            let (matchLocals, acc3) :=
+              if hd : discrIdx < args.size then
+                match hDs : args[discrIdx]'hd with
+                | .node _ _ discrNodes =>
+                  have hdLt : sizeOf (args[discrIdx]'hd) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem hd)
+                  discrNodes.attach.foldl (init := (nextLocals, acc2)) fun (curLocs, curAcc) ⟨d, hMem⟩ =>
+                    have hDLt : sizeOf d < sizeOf args := by
+                      have h := Array.sizeOf_lt_of_mem hMem
+                      rw [hDs] at hdLt
+                      simp only [Syntax.node.sizeOf_spec] at hdLt
+                      omega
+                    if d.getKind == ``Parser.Term.matchDiscr then
+                      match d with
+                      | .node _ _ dArgs =>
+                        let nextL :=
+                          match dArgs[0]? with
+                          | some optH => collectBinderNames source optH curLocs
+                          | none => curLocs
+                        let nextA :=
+                          if hd1 : 1 < dArgs.size then
+                            have : sizeOf (dArgs[1]'hd1) < sizeOf args := by
+                              have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hd1)
+                              simp only [Syntax.node.sizeOf_spec] at hDLt
+                              omega
+                            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (dArgs[1]'hd1) curAcc
+                          else curAcc
+                        (nextL, nextA)
+                      | _ => (curLocs, curAcc)
+                    else (curLocs, curAcc)
+                | _ => (nextLocals, acc2)
+              else (nextLocals, acc2)
+            if ha : altsIdx < args.size then
+              have : sizeOf (args[altsIdx]'ha) < sizeOf args := Array.sizeOf_lt_of_mem (Array.getElem_mem ha)
+              walkQuoted nowInQuot nextSkipDotted false stack opened none matchLocals (args[altsIdx]'ha) acc3
+            else acc3
+          if kind == ``Parser.Term.doMatch then walkMatch 2 3 4 6 else walkMatch 1 2 3 5
+        else if nowInQuot && (kind == ``Parser.Command.definition || kind == ``Parser.Command.theorem ||
+            kind == ``Parser.Command.abbrev || kind == ``Parser.Command.instance ||
+            kind == ``Parser.Command.example || kind == ``Parser.Command.opaque ||
+            kind == ``Parser.Command.axiom) then
+          -- Propagate `declSig` / `optDeclSig` parameter binders progressively into return type, body, and termination suffix.
+          let (_, finalAcc) :=
+            args.attach.foldl (init := (nextLocals, acc)) fun (curLocs, curAcc) ⟨child, hMem⟩ =>
+              have hChildLt : sizeOf child < sizeOf args := Array.sizeOf_lt_of_mem hMem
+              let ck := child.getKind
+              if ck == ``Parser.Command.declSig || ck == ``Parser.Command.optDeclSig then
+                match hSig : child with
+                | .node _ _ sigArgs =>
+                  let (sigLocs, accB) :=
+                    if hb0 : 0 < sigArgs.size then
+                      match hBl : sigArgs[0]'hb0 with
+                      | .node _ _ bList =>
+                        bList.attach.foldl (init := (curLocs, curAcc)) fun (bLocs, bAcc) ⟨b, hBMem⟩ =>
+                          have : sizeOf b < sizeOf args := by
+                            have hb := Array.sizeOf_lt_of_mem hBMem
+                            have h0 := Array.sizeOf_lt_of_mem (Array.getElem_mem hb0)
+                            rw [hBl] at h0
+                            simp only [Syntax.node.sizeOf_spec] at hChildLt h0
+                            omega
+                          let nextA :=
+                            if b.isIdent then bAcc
+                            else walkQuoted nowInQuot nextSkipDotted false stack opened none bLocs b bAcc
+                          (collectBinderNames source b bLocs, nextA)
+                      | _ => (curLocs, curAcc)
+                    else (curLocs, curAcc)
+                  let accTy :=
+                    if hb1 : 1 < sigArgs.size then
+                      have : sizeOf (sigArgs[1]'hb1) < sizeOf args := by
+                        have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hb1)
+                        simp only [Syntax.node.sizeOf_spec] at hChildLt
+                        omega
+                      walkQuoted nowInQuot nextSkipDotted false stack opened none sigLocs (sigArgs[1]'hb1) accB
+                    else accB
+                  (sigLocs, accTy)
+                | _ => (curLocs, curAcc)
+              else
+                (curLocs, walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs child curAcc)
+          finalAcc
+        else if nowInQuot && kind == ``Parser.Command.declValSimple then
+          -- `declValSimple`: [0]=":=", [1]=val, [2]=terminationSuffix, [3]=opt(whereDecls).
+          let whereLocals :=
+            match args[3]? with
+            | some wNode => collectBinderNames source wNode nextLocals
+            | none => nextLocals
+          args.attach.foldl (fun current ⟨child, _⟩ =>
+            walkQuoted nowInQuot nextSkipDotted false stack opened none whereLocals child current) acc
+        else if nowInQuot && kind == ``Parser.Term.matchAltsWhereDecls then
+          -- `matchAltsWhereDecls`: [0]=matchAlts, [1]=terminationSuffix, [2]=opt(whereDecls).
+          let whereLocals :=
+            match args[2]? with
+            | some wNode => collectBinderNames source wNode nextLocals
+            | none => nextLocals
+          args.attach.foldl (fun current ⟨child, _⟩ =>
+            walkQuoted nowInQuot nextSkipDotted false stack opened none whereLocals child current) acc
+        else if nowInQuot && kind == ``Parser.Termination.terminationBy then
+          -- `termination_by vars => body`: [0]="termination_by", [1]=opt, [2]=opt([vars, "=>"]), [3]=body.
+          let tbLocals :=
+            match args[2]? with
+            | some varsNode => collectBinderNames source varsNode nextLocals
+            | none => nextLocals
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none tbLocals (args[3]'h3) acc
+          else acc
+        else if nowInQuot && kind == ``Parser.Term.letRecDecl then
+          -- `letRecDecl`: [0]=doc, [1]=attrs, [2]=letDecl, [3]=terminationSuffix.
+          let acc2 :=
+            if h2 : 2 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[2]'h2) acc
+            else acc
+          let termLocals :=
+            match args[2]?.bind (·.getArgs[0]?) with
+            | some inner =>
+              if inner.getKind == ``Parser.Term.letIdDecl || inner.getKind == ``Parser.Term.letEqnsDecl then
+                match inner.getArgs[1]? with
+                | some paramBinders => collectBinderNames source paramBinders nextLocals
+                | none => nextLocals
+              else nextLocals
+            | none => nextLocals
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none termLocals (args[3]'h3) acc2
+          else acc2
+        else if nowInQuot && kind == ``Parser.Term.letrec then
+          -- `Parser.Term.letrec`: [0]=group "let" "rec", [1]=letRecDecls, [2]=";", [3]=body.
+          let recLocals :=
+            match args[1]? with
+            | some decls => collectBinderNames source decls nextLocals
+            | none => nextLocals
+          let accAfterDecls :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none recLocals (args[1]'h1) acc
+            else acc
+          if h3 : 3 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none recLocals (args[3]'h3) accAfterDecls
+          else accAfterDecls
+        else if nowInQuot && (kind == ``Parser.Term.doSeqIndent || kind == ``Parser.Term.doSeqBracketed) then
+          -- `doSeqIndent`: [0]=null(doSeqItem*); `doSeqBracketed`: [1]=null(doSeqItem*).
+          let listIdx := if kind == ``Parser.Term.doSeqIndent then 0 else 1
+          let walkDoItems (listNode : Syntax) (curLocals : Std.HashSet String)
+              (curAcc : Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind))
+              (hLt : sizeOf listNode < sizeOf args) :
+              Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind) :=
+            match listNode with
+            | .node _ _ itemArgs =>
+              let (_, finalAcc) :=
+                itemArgs.attach.foldl (init := (curLocals, curAcc)) fun (locs, a) ⟨child, hMem⟩ =>
+                  have : sizeOf child < sizeOf args := by
+                    have h1 := Array.sizeOf_lt_of_mem hMem
+                    simp only [Syntax.node.sizeOf_spec] at hLt
+                    omega
+                  let item := if child.getKind == ``Parser.Term.doSeqItem then child.getArgs[0]?.getD child else child
+                  let ik := item.getKind
+                  -- For `doLetRec`, recursive names are already in scope inside their own RHSs.
+                  let walkLocs :=
+                    if ik == ``Parser.Term.doLetRec then
+                      match item.getArgs[1]? with
+                      | some decls => collectBinderNames source decls locs
+                      | none => locs
+                    else locs
+                  let nextA := walkQuoted nowInQuot nextSkipDotted false stack opened none walkLocs child a
+                  let nextLocs :=
+                    if ik == ``Parser.Term.doLet then
+                      match item.getArgs[3]? with
+                      | some decl => collectBinderNames source decl walkLocs (some (environment, entryMod, stack, opened))
+                      | none => walkLocs
+                    else if ik == ``Parser.Term.doHave then
+                      match item.getArgs[2]? with
+                      | some decl => collectBinderNames source decl walkLocs (some (environment, entryMod, stack, opened))
+                      | none => walkLocs
+                    else if ik == ``Parser.Term.doLetArrow then
+                      match item.getArgs[3]? with
+                      | some decl => collectBinderNames source decl walkLocs (some (environment, entryMod, stack, opened))
+                      | none => walkLocs
+                    else if ik == ``Parser.Term.doLetElse then
+                      match item.getArgs[3]? with
+                      | some pat => collectBinderNames source pat walkLocs (some (environment, entryMod, stack, opened))
+                      | none => walkLocs
+                    else walkLocs
+                  (nextLocs, nextA)
+              finalAcc
+            | _ => curAcc
+          if h0 : listIdx = 0 ∧ 0 < args.size then
+            walkDoItems (args[0]'h0.2) nextLocals acc (Array.sizeOf_lt_of_mem (Array.getElem_mem h0.2))
+          else if h1 : listIdx = 1 ∧ 1 < args.size then
+            walkDoItems (args[1]'h1.2) nextLocals acc (Array.sizeOf_lt_of_mem (Array.getElem_mem h1.2))
+          else acc
+        else if nowInQuot && kind == ``Parser.Term.matchAlt then
+          let altLocals :=
+            match args[1]? with
+            | some pats => collectBinderNames source pats nextLocals (some (environment, entryMod, stack, opened))
+            | none => nextLocals
+          args.attach.foldl (fun current ⟨child, _⟩ =>
+            walkQuoted nowInQuot nextSkipDotted false stack opened none altLocals child current) acc
+        else if nowInQuot && kind == ``Parser.Term.structInst then
+          let innerAscribed? :=
+            match args[4]?.bind (fun optTy => optTy.getArgs[1]?) with
+            | some tyNode => extractAscribedTypeName? environment entryMod stack opened source tyNode
+            | none => ascribedType?
+          let fieldNodes : Array Syntax :=
+            match args[2]?.bind (fun fs => fs.getArgs[0]?) with
+            | some listNode => listNode.getArgs.filter fun n => n.getKind == ``Parser.Term.structInstField
+            | none => #[]
+          let allFieldNames : Array String :=
+            fieldNodes.foldl (init := #[]) fun names fNode =>
+              match fNode.getArgs[0]?.bind (·.getArgs[0]?) with
+              | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                let rawNm := String.Pos.Raw.extract source s e
+                let nm := (rawNm.splitOn ".").headD rawNm
+                if names.contains nm then names else names.push nm
+              | _ => names
+          let accWithHits :=
+            fieldNodes.foldl (init := acc) fun cur fNode =>
+              match fNode.getArgs[0]?, fNode.getArgs[1]? with
+              | some lval, some rhs =>
+                let isPunned := rhs.getArgs.isEmpty
+                let cur1 :=
+                  match lval.getArgs[0]? with
+                  | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                    let slice := String.Pos.Raw.extract source s e
+                    let headSeg := (slice.splitOn ".").headD slice
+                    let line := (fileMap.toPosition s).line
+                    let cHead :=
+                      if hasStructFieldText && headSeg == oldShort && oldShort != newShort then
+                        if !slice.contains '.' && isPunned then
+                          let edit : ByteEdit := { startByte := s.byteIdx, endByte := e.byteIdx, replacement := s!"{newShort} := {oldShort}" }
+                          (cur.1, cur.2.push (edit, line, .structField innerAscribed? allFieldNames))
+                        else
+                          match componentByteEdit? s.byteIdx slice 0 oldShort newShort with
+                          | some edit => (cur.1, cur.2.push (edit, line, .structField innerAscribed? allFieldNames))
+                          | none => cur
+                      else if !isStructField && isPunned && !slice.contains '.' && hasScopeRelText && !nextLocals.contains slice then
+                        -- Non-field global referenced via punning `{ foo }` → `{ foo := newShort }`.
+                        match resolveIdentInScope environment entryMod stack opened slice with
+                        | some (resolvedPriv, full, _) =>
+                          if resolvedPriv == (isPrivateTarget && entryMod == targetMod) &&
+                              full == targetConst && slice == oldShort && oldShort != newShort then
+                            let edit : ByteEdit := {
+                              startByte := s.byteIdx, endByte := e.byteIdx,
+                              replacement := s!"{oldShort} := {newShort}"
+                            }
+                            (cur.1.push edit, cur.2)
+                          else cur
+                        | none => cur
+                      else cur
+                    if hasDotText && slice.contains '.' then
+                      let subHits := dottedComponentByteEdits s.byteIdx slice oldShort newShort (minIdx := 1)
+                      (cHead.1, subHits.foldl (fun a ed => a.push (ed, line, .proj none)) cHead.2)
+                    else cHead
+                  | _ => cur
+                -- Also check numeric/indexed sub-field projections `{ e.1.f := 3 }` (`lval.args[1]`) when `hasDotText`.
+                if hasDotText then
+                  match lval.getArgs[1]? with
+                  | some subProjs =>
+                    subProjs.getArgs.foldl (init := cur1) fun c sub =>
+                      match sub.getArgs[1]? with
+                      | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                        let slice := String.Pos.Raw.extract source s e
+                        let hits := dottedComponentByteEdits s.byteIdx slice oldShort newShort (minIdx := 0)
+                        let line := (fileMap.toPosition s).line
+                        (c.1, hits.foldl (fun a ed => a.push (ed, line, .proj none)) c.2)
+                      | _ => c
+                  | none => cur1
+                else cur1
+              | _, _ => cur
+          -- Recurse into `with` sources (`args[1]`), field values (`rhs`), and optional type (`args[4]`),
+          -- skipping field-name `lval` identifiers already handled above.
+          let acc1 :=
+            if h1 : 1 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h1) accWithHits
+            else accWithHits
+          let acc2 :=
+            if h2 : 2 < args.size then
+              let rec walkFieldRhs (node : Syntax)
+                  (cur : Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind)) :
+                  Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind) :=
+                match node with
+                | .node _ nk nargs =>
+                  if nk == ``Parser.Term.structInstField then
+                    if hr : 1 < nargs.size then
+                      -- `nargs[1]` is `null #[binderList, optType, structInstFieldDef]` (or empty if punned).
+                      match hRhs : nargs[1]'hr with
+                      | .node _ _ rhsArgs =>
+                        have hRhsLt : sizeOf (nargs[1]'hr) < sizeOf nargs := Array.sizeOf_lt_of_mem (Array.getElem_mem hr)
+                        let (fieldLocals, accB) :=
+                          if hb0 : 0 < rhsArgs.size then
+                            match hBl : rhsArgs[0]'hb0 with
+                            | .node _ _ bList =>
+                              bList.attach.foldl (init := (nextLocals, cur)) fun (curLocs, curAcc) ⟨b, hMem⟩ =>
+                                have : sizeOf b < sizeOf nargs := by
+                                  have hb := Array.sizeOf_lt_of_mem hMem
+                                  have h0 := Array.sizeOf_lt_of_mem (Array.getElem_mem hb0)
+                                  rw [hRhs] at hRhsLt
+                                  rw [hBl] at h0
+                                  simp only [Syntax.node.sizeOf_spec] at hRhsLt h0
+                                  omega
+                                let nextA :=
+                                  if b.isIdent then curAcc
+                                  else walkQuoted nowInQuot nextSkipDotted false stack opened none curLocs b curAcc
+                                (collectBinderNames source b curLocs, nextA)
+                            | _ => (nextLocals, cur)
+                          else (nextLocals, cur)
+                        let accTy :=
+                          if hb1 : 1 < rhsArgs.size then
+                            have : sizeOf (rhsArgs[1]'hb1) < sizeOf nargs := by
+                              have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hb1)
+                              rw [hRhs] at hRhsLt
+                              simp only [Syntax.node.sizeOf_spec] at hRhsLt
+                              omega
+                            walkQuoted nowInQuot nextSkipDotted false stack opened none fieldLocals (rhsArgs[1]'hb1) accB
+                          else accB
+                        if hb2 : 2 < rhsArgs.size then
+                          have : sizeOf (rhsArgs[2]'hb2) < sizeOf nargs := by
+                            have h := Array.sizeOf_lt_of_mem (Array.getElem_mem hb2)
+                            rw [hRhs] at hRhsLt
+                            simp only [Syntax.node.sizeOf_spec] at hRhsLt
+                            omega
+                          walkQuoted nowInQuot nextSkipDotted false stack opened none fieldLocals (rhsArgs[2]'hb2) accTy
+                        else accTy
+                      | _ => cur
+                    else cur
+                  else
+                    nargs.attach.foldl (fun c ⟨ch, _⟩ => walkFieldRhs ch c) cur
+                | _ => cur
+              termination_by sizeOf node
+              decreasing_by
+                all_goals
+                  simp_wf
+                  first
+                  | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem ‹_›); omega)
+                  | (have := Array.sizeOf_lt_of_mem ‹_›; omega)
+                  | omega
+              walkFieldRhs (args[2]'h2) acc1
+            else acc1
+          if h4 : 4 < args.size then
+            walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[4]'h4) acc2
+          else acc2
+        else if nowInQuot && kind == ``Parser.Term.app then
+          if h01 : 1 < args.size then
+            have h0 : 0 < args.size := by omega
+            let fnNode := args[0]'h0
+            let argsNode := args[1]'h01
+            if fnNode.getKind == ``Parser.Term.dotIdent then
+              let appliedCount := argsNode.getArgs.foldl (init := 0) fun n a =>
+                let ak := a.getKind
+                if ak == ``Parser.Term.namedArgument || ak == ``Parser.Term.ellipsis || a.isAntiquotSplice then n
+                else n + 1
+              let accWithDot :=
+                if !hasDotText then acc
+                else
+                  match fnNode.getArgs[1]? with
+                  | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                    let slice := String.Pos.Raw.extract source s e
+                    if slice == targetConst || slice.startsWith (targetConst ++ ".") then
+                      walkQuoted nowInQuot nextSkipDotted false stack opened ascribedType? nextLocals (args[0]'h0) acc
+                    else
+                      let lastIdx := (slice.splitOn ".").length - 1
+                      let hits := dottedComponentByteEdits s.byteIdx slice oldShort newShort (minIdx := lastIdx)
+                      let line := (fileMap.toPosition s).line
+                      (acc.1, hits.foldl (fun a ed => a.push (ed, line, .dotIdent appliedCount ascribedType?)) acc.2)
+                  | _ => acc
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[1]'h01) accWithDot
+            else
+              args.attach.foldl (fun current ⟨child, _⟩ =>
+                walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals child current) acc
+          else
+            args.attach.foldl (fun current ⟨child, _⟩ =>
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals child current) acc
+        else if nowInQuot && kind == ``Parser.Term.dotIdent then
+          if !hasDotText then acc
+          else
+            match args[1]? with
+            | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+              let slice := String.Pos.Raw.extract source s e
+              if slice == targetConst || slice.startsWith (targetConst ++ ".") then
+                args.attach.foldl (fun current ⟨child, _⟩ =>
+                  walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals child current) acc
+              else
+                let lastIdx := (slice.splitOn ".").length - 1
+                let hits := dottedComponentByteEdits s.byteIdx slice oldShort newShort (minIdx := lastIdx)
+                let line := (fileMap.toPosition s).line
+                (acc.1, hits.foldl (fun a ed => a.push (ed, line, .dotIdent 0 ascribedType?)) acc.2)
+            | _ => acc
+        else if nowInQuot && (kind == ``Parser.Term.proj || kind == ``Parser.Term.pipeProj) then
+          let accAfterRecv :=
+            if h0 : 0 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[0]'h0) acc
+            else acc
+          let accAfterMethod :=
+            if !hasDotText then accAfterRecv
+            else
+              let recvAscribed? : Option Name :=
+                let rec unwrapParen (fuel : Nat) (s : Syntax) : Syntax :=
+                  match fuel with
+                  | 0 => s
+                  | rem + 1 =>
+                    if s.getKind == ``Parser.Term.paren then unwrapParen rem (s.getArgs[1]?.getD s)
+                    else s
+                match args[0]? with
+                | some recv =>
+                  let core := unwrapParen 8 recv
+                  if core.getKind == ``Parser.Term.typeAscription then
+                    core.getArgs[3]?.bind fun tyNode =>
+                      extractAscribedTypeName? environment entryMod stack opened source tyNode
+                  else none
+                | none => none
+              match args[2]? with
+              | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                let slice := String.Pos.Raw.extract source s e
+                let line := (fileMap.toPosition s).line
+                -- Only component 0 belongs to `recvAscribed?`; chained components (`a.b`) have `none`.
+                let hit0 :=
+                  match componentByteEdit? s.byteIdx slice 0 oldShort newShort with
+                  | some ed => #[(ed, line, QuotedDotKind.proj recvAscribed?)]
+                  | none => #[]
+                let restHits :=
+                  (dottedComponentByteEdits s.byteIdx slice oldShort newShort (minIdx := 1)).map fun ed =>
+                    (ed, line, QuotedDotKind.proj none)
+                (accAfterRecv.1, accAfterRecv.2 ++ hit0 ++ restHits)
+              | _ => accAfterRecv
+          if kind == ``Parser.Term.pipeProj then
+            if h4 : 4 < args.size then
+              walkQuoted nowInQuot nextSkipDotted false stack opened none nextLocals (args[4]'h4) accAfterMethod
+            else accAfterMethod
+          else accAfterMethod
+        else
+          args.attach.foldl (fun current ⟨child, _⟩ =>
+            walkQuoted nowInQuot nextSkipDotted nextSkipMacroLhs stack opened none nextLocals child current) acc
     | _ => acc
   termination_by sizeOf stx
   decreasing_by
-    · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
-      simp_wf; omega
-    · have := Array.sizeOf_lt_of_mem ‹_›
-      simp_wf; omega
-  return cmds.foldl (fun acc cmd => walkQuoted false cmd acc) #[]
+    all_goals
+      simp_wf
+      first
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 0) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 1) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 2) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 3) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 4) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 5) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 6) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 7) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem (i := 8) (h := ‹_›)); omega)
+      | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem ‹_›); omega)
+      | (have := Array.sizeOf_lt_of_mem ‹_›; omega)
+      | omega
+  let rec walkCmd (fuel : Nat) (stack : ScopeStack) (opened : List OpenedScope)
+      (stx : Syntax) (acc : Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind)) :
+      ScopeStack × List OpenedScope × (Array ByteEdit × Array (ByteEdit × Nat × QuotedDotKind)) :=
+    match fuel with
+    | 0 => (stack, opened, acc)
+    | remaining + 1 =>
+      let kind := stx.getKind
+      if kind == ``Parser.Command.in then
+        match stx.getArgs[0]?, stx.getArgs[2]? with
+        | some hdr, some body =>
+          let (stack1, opened1, acc1) := walkCmd remaining stack opened hdr acc
+          let (_, _, acc2) := walkCmd remaining stack1 opened1 body acc1
+          (stack, opened, acc2)
+        | _, _ => (stack, opened, acc)
+      else if kind == ``Parser.Command.namespace || kind == ``Parser.Command.section then
+        (stepNamespaceStack source stack stx, opened, acc)
+      else if kind == ``Parser.Command.end then
+        let nextStack := stepNamespaceStack source stack stx
+        let nextOpened := opened.filter fun o => o.depth ≤ scopeDepth nextStack
+        (nextStack, nextOpened, acc)
+      else if kind == ``Parser.Command.open then
+        let nextOpened :=
+          match stx.getArgs[1]? with
+          | some openDecl => applyOpenDeclToOpened source stack opened openDecl
+          | none => opened
+        (stack, nextOpened, acc)
+      else
+        (stack, opened, walkQuoted false false false stack opened none {} stx acc)
+  let (_, _, (directEdits, dotHits)) :=
+    cmds.foldl (init := ([], [], (#[], #[]))) fun (stack, opened, acc) cmd =>
+      walkCmd 64 stack opened cmd acc
+  let mut edits := directEdits
+  if !dotHits.isEmpty then
+    let mut candCache : Std.HashMap QuotedDotKind (Array (Bool × String)) := {}
+    let mut macroExpCache : Std.HashMap (Bool × String) Bool := {}
+    let checkMacroExp := fun (cache : Std.HashMap (Bool × String) Bool) (cPriv : Bool) (cName : String) => do
+      match cache[(cPriv, cName)]? with
+      | some v => return (v, cache)
+      | none =>
+        let v ← hasMacroExpandedUsageInIleans ileans cName oldShort cPriv entryMod entryMod
+        return (v, cache.insert (cPriv, cName) v)
+    for (edit, line, dotKind) in dotHits do
+      let candidates :=
+        match candCache[dotKind]? with
+        | some c => c
+        | none => findQuotedDotIdentCandidates environment entryMod oldShort dotKind
+      if !candCache.contains dotKind then
+        candCache := candCache.insert dotKind candidates
+      let targetKey := (isPrivateTarget && entryMod == targetMod, targetConst)
+      let matchesBatchOrTarget (cPriv : Bool) (cName : String) : Bool :=
+        (cPriv == targetKey.1 && cName == targetConst) ||
+        (if cPriv then batchGlobalRenames[(true, entryMod, cName)]? == some newShort
+         else batchGlobalRenames[(false, "", cName)]? == some newShort)
+      let allMatchBatch :=
+        !candidates.isEmpty && candidates.contains targetKey &&
+        candidates.all fun (cPriv, cName) => matchesBatchOrTarget cPriv cName
+      if allMatchBatch then
+        edits := edits.push edit
+      else if candidates.size > 1 && candidates.contains targetKey then
+        -- Attempt `.ilean` expansion-site back-linking disambiguation when `ileans` is available:
+        -- if `targetKey` has macro-expanded usages in `ileans`, rule out any competing candidate
+        -- that has neither macro-expanded usages nor any reference to its parent type in `entryMod`.
+        let mut resolvedByBacklink := false
+        if !ileans.isEmpty then
+          let (targetHasExp, c1) ← checkMacroExp macroExpCache targetKey.1 targetKey.2
+          macroExpCache := c1
+          if targetHasExp then
+            let mut allCompetitorsEliminated := true
+            for (cPriv, cName) in candidates do
+              if !matchesBatchOrTarget cPriv cName then
+                let parentRefd :=
+                  match entryIlean? with
+                  | some ei => parentPrefixReferencedInIlean ei cName
+                  | none => true
+                if parentRefd then
+                  allCompetitorsEliminated := false
+                else
+                  let (cHasExp, c2) ← checkMacroExp macroExpCache cPriv cName
+                  macroExpCache := c2
+                  if cHasExp then
+                    allCompetitorsEliminated := false
+            resolvedByBacklink := allCompetitorsEliminated
+        if resolvedByBacklink then
+          edits := edits.push edit
+        else
+          let names := candidates.toList.map Prod.snd
+          IO.eprintln s!"[name-tree] Warning: ambiguous macro-quoted `.{oldShort}` at {filePath}:{line} (candidates: {String.intercalate ", " names}); skipped."
+  return edits
 
 /-- Collect all semantic `ReferenceSite`s for global constant `targetModule`/`targetConst`. -/
 def collectGlobalReferenceSites (ileans : Array LoadedModuleIlean)
@@ -1096,23 +2992,25 @@ private def exprHasForallBinder (env : Environment) (unfoldFuel : Nat) (expr : E
       | _ => false
   go unfoldFuel expr
 
-/-- Return all non-internal constants in `env` (including `private` declarations belonging to
-    `entryMod`) whose final name segment equals `shortMethod` and whose type has a `forallE`
-    binder named `binderName`. -/
-private def findQuotedMethodCandidates (env : Environment) (entryMod shortMethod binderName : String) : Array String :=
+/-- Return all non-internal constants `(isPrivInMod, userName)` in `env` (including `private`
+    declarations belonging to `entryMod`) whose final name segment equals `shortMethod` and whose
+    type has a `forallE` binder named `binderName`. -/
+private def findQuotedMethodCandidates (env : Environment) (entryMod shortMethod binderName : String) :
+    Array (Bool × String) :=
   let privPrefix := s!"_private.{entryMod}.0."
   env.constants.fold (init := #[]) fun acc constName constInfo =>
-    let userName? : Option Name :=
+    let (isPrivInMod, userName?) : Bool × Option Name :=
       if constName.toString.startsWith privPrefix then
         match Lean.privateToUserName? constName with
-        | some u => if u.isInternalDetail then none else some u
-        | none => none
-      else if constName.isInternalDetail then none
-      else some constName
+        | some u => if u.isInternalDetail then (false, none) else (true, some u)
+        | none => (false, none)
+      else if Lean.isPrivateName constName || constName.isInternalDetail then (false, none)
+      else (false, some constName)
     match userName? with
     | some (.str parent lastSeg) =>
       if parent != .anonymous && lastSeg == shortMethod && exprHasForallBinder env 64 constInfo.type binderName then
-        acc.push constName.toString
+        let cand := (isPrivInMod, (Name.str parent lastSeg).toString)
+        if acc.contains cand then acc else acc.push cand
       else acc
     | _ => acc
 
@@ -1125,22 +3023,11 @@ structure NamedArgAppSite where
   fnIdentText? : Option String
   projIdentName? : Option Name
   projMethod? : Option String
+  quotStack : ScopeStack := []
+  quotOpened : List OpenedScope := []
   argStartByte : Nat
   argEndByte : Nat
   argLine : Nat
-
-/-- Per-process cache of raw file sources keyed by `filePath` so `--batch` pre-filters never
-    re-read the same file from disk. -/
-private initialize fileSourceCache : IO.Ref (Std.HashMap String String) ← IO.mkRef {}
-
-private def readFileCached (filePath : String) : IO String := do
-  let cached ← fileSourceCache.get
-  match cached[filePath]? with
-  | some src => return src
-  | none =>
-    let src ← IO.FS.readFile filePath
-    fileSourceCache.modify fun m => m.insert filePath src
-    return src
 
 /-- Per-process cache of `NamedArgAppSite`s indexed by argument name, keyed by `(filePath, module)`.
     `none` means the file contains no `:=` (hence zero `Term.namedArgument` nodes). -/
@@ -1185,59 +3072,132 @@ private def getNamedArgSitesCached (entry : LoadedModuleIlean) (source : String)
             | .str _ lastSeg => (none, some lastSeg)
             | _ => (none, none)
           | _ => (none, none)
+        else if kind == ``Parser.Term.dotIdent then
+          match projArgs[1]? with
+          | some (Syntax.ident _ _ val _) =>
+            match val.eraseMacroScopes with
+            | .str _ lastSeg => (none, some lastSeg)
+            | _ => (none, none)
+          | _ => (none, none)
         else (none, none)
       | _ => (none, none)
-    let rec walkApp (inQuot : Bool) (stx : Syntax)
-        (acc : Std.HashMap String (Array NamedArgAppSite)) :
+    let rec walkApp (inQuot : Bool) (stack : ScopeStack) (opened : List OpenedScope)
+        (stx : Syntax) (acc : Std.HashMap String (Array NamedArgAppSite)) :
         Std.HashMap String (Array NamedArgAppSite) :=
       match stx with
       | .node _ kind args =>
         if kind == ``Parser.Term.dynamicQuot then
           if h : 3 < args.size then
-            walkApp true (args[3]'h) acc
+            walkApp true stack opened (args[3]'h) acc
           else acc
+        else if kind == ``Parser.Term.open || kind == ``Parser.Tactic.open then
+          let nextOpened :=
+            match args[1]? with
+            | some openDecl => applyOpenDeclToOpened source stack opened openDecl
+            | none => opened
+          if h3 : 3 < args.size then walkApp inQuot stack nextOpened (args[3]'h3) acc else acc
+        else if kind == ``Parser.Command.in &&
+            (args[0]?.map (fun h => h.getKind == ``Parser.Command.open || h.getKind == ``Parser.Command.namespace) |>.getD false) then
+          let nextStack :=
+            match args[0]? with
+            | some h => if h.getKind == ``Parser.Command.namespace then stepNamespaceStack source stack h else stack
+            | none => stack
+          let nextOpened :=
+            match args[0]?.bind (fun h => if h.getKind == ``Parser.Command.open then h.getArgs[1]? else none) with
+            | some openDecl => applyOpenDeclToOpened source nextStack opened openDecl
+            | none => opened
+          if h2 : 2 < args.size then walkApp inQuot nextStack nextOpened (args[2]'h2) acc else acc
         else
           let nowInQuot :=
             if syntaxIsAntiquot stx then false
             else inQuot || syntaxIsQuot stx
+          let recordNamedArgs (fn : Syntax) (argsNode : Syntax) (isPipeProj : Bool)
+              (cur : Std.HashMap String (Array NamedArgAppSite)) :
+              Std.HashMap String (Array NamedArgAppSite) :=
+            let coreFn := unwrapCallee 8 fn
+            let fnStart? := coreFn.getPos?.map (·.byteIdx)
+            let fnEnd? := coreFn.getTailPos?.map (·.byteIdx)
+            let fnIdentText? :=
+              if isPipeProj then none
+              else
+                match coreFn with
+                | .ident (.original _ s _ e) _ _ _ => some (String.Pos.Raw.extract source s e)
+                | _ => none
+            let (projIdentName?, projMethod?) :=
+              if isPipeProj then
+                match coreFn with
+                | .ident _ _ val _ =>
+                  match val.eraseMacroScopes with
+                  | .str _ lastSeg => (none, some lastSeg)
+                  | _ => (none, none)
+                | _ => (none, none)
+              else extractProjInfo coreFn
+            argsNode.getArgs.foldl (init := cur) fun current arg =>
+              if arg.getKind == ``Parser.Term.namedArgument then
+                match arg.getArgs[1]? with
+                | some (Syntax.ident (.original _ s _ e) _ _ _) =>
+                  let argName := String.Pos.Raw.extract source s e
+                  let site : NamedArgAppSite := {
+                    inQuot := nowInQuot
+                    fnStart?, fnEnd?, fnIdentText?, projIdentName?, projMethod?
+                    quotStack := if nowInQuot then stack else []
+                    quotOpened := if nowInQuot then opened else []
+                    argStartByte := s.byteIdx
+                    argEndByte := e.byteIdx
+                    argLine := (fileMap.toPosition s).line
+                  }
+                  current.insert argName ((current.getD argName #[]).push site)
+                | _ => current
+              else current
           let accWithArgs :=
             if kind == ``Parser.Term.app then
               match args[0]?, args[1]? with
-              | some fn, some argsNode =>
-                let coreFn := unwrapCallee 8 fn
-                let fnStart? := coreFn.getPos?.map (·.byteIdx)
-                let fnEnd? := coreFn.getTailPos?.map (·.byteIdx)
-                let fnIdentText? :=
-                  match coreFn with
-                  | .ident (.original _ s _ e) _ _ _ => some (String.Pos.Raw.extract source s e)
-                  | _ => none
-                let (projIdentName?, projMethod?) := extractProjInfo coreFn
-                argsNode.getArgs.foldl (init := acc) fun current arg =>
-                  if arg.getKind == ``Parser.Term.namedArgument then
-                    match arg.getArgs[1]? with
-                    | some (Syntax.ident (.original _ s _ e) _ _ _) =>
-                      let argName := String.Pos.Raw.extract source s e
-                      let site : NamedArgAppSite := {
-                        inQuot := nowInQuot
-                        fnStart?, fnEnd?, fnIdentText?, projIdentName?, projMethod?
-                        argStartByte := s.byteIdx
-                        argEndByte := e.byteIdx
-                        argLine := (fileMap.toPosition s).line
-                      }
-                      current.insert argName ((current.getD argName #[]).push site)
-                    | _ => current
-                  else current
+              | some fn, some argsNode => recordNamedArgs fn argsNode false acc
+              | _, _ => acc
+            else if kind == ``Parser.Term.pipeProj then
+              match args[2]?, args[4]? with
+              | some methodIdent, some argsNode => recordNamedArgs methodIdent argsNode true acc
               | _, _ => acc
             else acc
-          args.attach.foldl (fun current ⟨child, _⟩ => walkApp nowInQuot child current) accWithArgs
+          args.attach.foldl (fun current ⟨child, _⟩ => walkApp nowInQuot stack opened child current) accWithArgs
       | _ => acc
     termination_by sizeOf stx
     decreasing_by
-      · have := Array.sizeOf_lt_of_mem (Array.getElem_mem h)
-        simp_wf; omega
-      · have := Array.sizeOf_lt_of_mem ‹_›
-        simp_wf; omega
-    let sitesByArg := cmds.foldl (fun acc cmd => walkApp false cmd acc) {}
+      all_goals
+        first
+        | (have := Array.sizeOf_lt_of_mem (Array.getElem_mem ‹_›); simp_wf; omega)
+        | (have := Array.sizeOf_lt_of_mem ‹_›; simp_wf; omega)
+    let rec walkCmdApps (fuel : Nat) (stack : ScopeStack) (opened : List OpenedScope)
+        (stx : Syntax) (acc : Std.HashMap String (Array NamedArgAppSite)) :
+        ScopeStack × List OpenedScope × Std.HashMap String (Array NamedArgAppSite) :=
+      match fuel with
+      | 0 => (stack, opened, acc)
+      | remaining + 1 =>
+        let kind := stx.getKind
+        if kind == ``Parser.Command.in then
+          match stx.getArgs[0]?, stx.getArgs[2]? with
+          | some hdr, some body =>
+            let (stack1, opened1, acc1) := walkCmdApps remaining stack opened hdr acc
+            let (_, _, acc2) := walkCmdApps remaining stack1 opened1 body acc1
+            (stack, opened, acc2)
+          | _, _ => (stack, opened, acc)
+        else if kind == ``Parser.Command.namespace || kind == ``Parser.Command.section then
+          (stepNamespaceStack source stack stx, opened, acc)
+        else if kind == ``Parser.Command.end then
+          let nextStack := stepNamespaceStack source stack stx
+          let nextOpened := opened.filter fun o => o.depth ≤ scopeDepth nextStack
+          (nextStack, nextOpened, acc)
+        else if kind == ``Parser.Command.open then
+          let nextOpened :=
+            match stx.getArgs[1]? with
+            | some openDecl => applyOpenDeclToOpened source stack opened openDecl
+            | none => opened
+          (stack, nextOpened, acc)
+        else
+          (stack, opened, walkApp false stack opened stx acc)
+    let (_, _, sitesByArg) :=
+      cmds.foldl (init := ([], [], {})) fun (stack, opened, acc) cmd =>
+        walkCmdApps 64 stack opened cmd acc
     let result := some (fileMap, sitesByArg)
     namedArgSitesCache.modify fun m => m.insert cacheKey result
     return result
@@ -1248,11 +3208,15 @@ private def getNamedArgSitesCached (entry : LoadedModuleIlean) (source : String)
 def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     (parentMod parentConst oldLocal newLocal : String) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
-  let key : Lsp.RefIdent := .const parentMod parentConst
-  let privKey : Lsp.RefIdent := .const parentMod s!"_private.{parentMod}.0.{parentConst}"
-  let shortMethod := (parentConst.splitOn ".").getLastD parentConst
+  let privPrefix := s!"_private.{parentMod}.0."
+  let userParentConst :=
+    if parentConst.startsWith privPrefix then (parentConst.drop privPrefix.length).toString
+    else parentConst
+  let key : Lsp.RefIdent := .const parentMod userParentConst
+  let privKey : Lsp.RefIdent := .const parentMod s!"{privPrefix}{userParentConst}"
+  let shortMethod := (userParentConst.splitOn ".").getLastD userParentConst
   let isPrivateParent : Bool :=
-    parentConst.startsWith s!"_private.{parentMod}.0." ||
+    parentConst.startsWith privPrefix ||
     match ileans.find? fun e => e.ilean.module.toString == parentMod with
     | none => false
     | some e =>
@@ -1268,8 +3232,8 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
     let modStr := entry.ilean.module.toString
     let cacheKey := s!"{entry.sourcePath}::{modStr}"
     let cachedSites? := (← namedArgSitesCache.get)[cacheKey]?
-    let allowQuotedMatch := parentConst.contains '.' || modStr == parentMod
-    let canMatchQuotedProj := parentConst.contains '.' && !isPrivateParent
+    let allowQuotedMatch := !isPrivateParent || modStr == parentMod
+    let canMatchQuotedProj := userParentConst.contains '.' && (!isPrivateParent || modStr == parentMod)
     let indexed? ←
       match cachedSites? with
       | some cached => pure cached
@@ -1281,7 +3245,8 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
         else
           let hasNamedArgText := (source.splitOn oldLocal).length > 1
           let hasQuotedCallCandidate :=
-            allowQuotedMatch && hasNamedArgText && source.contains '`' && (source.splitOn parentConst).length > 1
+            allowQuotedMatch && hasNamedArgText && source.contains '`' &&
+              ((source.splitOn userParentConst).length > 1 || (source.splitOn shortMethod).length > 1)
           let hasQuotedProjCandidate :=
             canMatchQuotedProj && hasNamedArgText && source.contains '`' &&
               source.contains '.' && (source.splitOn shortMethod).length > 1
@@ -1303,31 +3268,53 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
         | some fnStart, some fnEnd =>
           usageRanges.any fun (uStart, uEnd) => fnStart ≤ uStart && uEnd == fnEnd
         | _, _ => false
-      let matchesDirect :=
-        matchesUsage || (site.inQuot && allowQuotedMatch && site.fnIdentText? == some parentConst)
+      let matchesDirect ← do
+        if matchesUsage then
+          pure true
+        else if site.inQuot && allowQuotedMatch then
+          match site.fnIdentText? with
+          | some fnText =>
+            let env ← match entryEnv? with
+              | some env => pure env
+              | none =>
+                let env ← loadModuleEnvironmentCached modStr
+                entryEnv? := some env
+                pure env
+            let importsParent := modStr == parentMod || env.header.moduleNames.contains parentMod.toName
+            if !importsParent then pure false
+            else
+              match resolveIdentInScope env modStr site.quotStack site.quotOpened fnText with
+              | some (resolvedPriv, full, _) =>
+                pure (full == userParentConst && resolvedPriv == (isPrivateParent && modStr == parentMod))
+              | none => pure false
+          | none => pure false
+        else pure false
       if matchesDirect then
         directEdits := directEdits.push {
           startByte := site.argStartByte, endByte := site.argEndByte, replacement := newLocal
         }
       else if site.inQuot && canMatchQuotedProj && site.projMethod? == some shortMethod then
-        let isProjMatch ←
-          match site.projIdentName? with
-          | some clean =>
-            if clean.toString == parentConst then pure true
-            else
-              let env ← match entryEnv? with
-                | some env => pure env
-                | none =>
-                  let env ← loadModuleEnvironmentCached modStr
-                  entryEnv? := some env
-                  pure env
-              pure !(env.contains clean)
-          | none => pure true
-        if isProjMatch then
-          quotedProjHits := quotedProjHits.push (
-            { startByte := site.argStartByte, endByte := site.argEndByte, replacement := newLocal },
-            site.argLine
-          )
+        let env ← match entryEnv? with
+          | some env => pure env
+          | none =>
+            let env ← loadModuleEnvironmentCached modStr
+            entryEnv? := some env
+            pure env
+        let importsParent := modStr == parentMod || env.header.moduleNames.contains parentMod.toName
+        if importsParent then
+          let isProjMatch :=
+            match site.projIdentName? with
+            | some clean =>
+              clean.toString == userParentConst ||
+                (!(env.contains clean) &&
+                 !(env.contains (Lean.mkPrivateNameCore modStr.toName clean)) &&
+                 (resolveIdentInScope env modStr site.quotStack site.quotOpened clean.toString).isNone)
+            | none => true
+          if isProjMatch then
+            quotedProjHits := quotedProjHits.push (
+              { startByte := site.argStartByte, endByte := site.argEndByte, replacement := newLocal },
+              site.argLine
+            )
     let mut edits := directEdits
     if !quotedProjHits.isEmpty then
       let entryEnv ← match entryEnv? with
@@ -1335,11 +3322,13 @@ def collectNamedArgCallPlans (ileans : Array LoadedModuleIlean)
         | none => loadModuleEnvironmentCached modStr
       let quotedProjCandidates :=
         findQuotedMethodCandidates entryEnv modStr shortMethod oldLocal
-      if quotedProjCandidates == #[parentConst] then
+      let targetKey := (isPrivateParent && modStr == parentMod, userParentConst)
+      if quotedProjCandidates == #[targetKey] then
         edits := edits ++ quotedProjHits.map Prod.fst
-      else if quotedProjCandidates.size > 1 && quotedProjCandidates.contains parentConst then
+      else if quotedProjCandidates.size > 1 && quotedProjCandidates.contains targetKey then
+        let names := quotedProjCandidates.toList.map Prod.snd
         for (_, line) in quotedProjHits do
-          IO.eprintln s!"[name-tree] Warning: ambiguous macro-quoted `.{shortMethod} ({oldLocal} := ...)` at {entry.sourcePath}:{line} (candidates: {String.intercalate ", " quotedProjCandidates.toList}); skipped."
+          IO.eprintln s!"[name-tree] Warning: ambiguous macro-quoted `.{shortMethod} ({oldLocal} := ...)` at {entry.sourcePath}:{line} (candidates: {String.intercalate ", " names}); skipped."
     if !edits.isEmpty then
       plans := plans.push { filePath := entry.sourcePath, edits }
   return plans
@@ -1660,8 +3649,11 @@ def collectChildEditsFromLocations (environment : Environment) (source : String)
 
 /-- Collect all cross-file `FileRenamePlan`s for renaming global constant `targetModule`/`targetConst`. -/
 def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
-    (targetModule targetConst oldShort newShort : String) : IO (Array FileRenamePlan) := do
+    (targetModule targetConst oldShort newShort : String)
+    (batchGlobalRenames : Std.HashMap (Bool × String × String) String := {}) : IO (Array FileRenamePlan) := do
   let mut plans : Array FileRenamePlan := #[]
+  let mut totalQuotationEdits : Nat := 0
+  let mut macroExpansionSites : Array (String × Nat) := #[]
   let isPrivateTarget := isPrivateTargetInIleans ileans targetModule targetConst
   let ctorOpt ← structureCtorForField? targetModule targetConst oldShort isPrivateTarget
   let isStructField := ctorOpt.isSome
@@ -1675,6 +3667,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
       (moduleDefinesPrivateConst ileans entryMod targetConst ||
        moduleDefinesPublicConst ileans entryMod targetConst)
     let mut directLocs : Array Lsp.RefInfo.Location := #[]
+    let mut directUsageLocs : Array Lsp.RefInfo.Location := #[]
     let mut childLocs : Array (Lsp.RefInfo.Location × Nat) := #[]
     for (ident, refInfo) in entry.ilean.references do
       match ident with
@@ -1682,6 +3675,7 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
         if modName == targetModule && matchesIleanConstName constName targetModule targetConst then
           if let some defLoc := refInfo.definition? then directLocs := directLocs.push defLoc
           directLocs := directLocs ++ refInfo.usages
+          directUsageLocs := directUsageLocs ++ refInfo.usages
         else if isChildOfIleanConstName constName modName targetConst &&
             (if isPrivateTarget then
                modName == targetModule && constName.startsWith s!"_private.{targetModule}.0."
@@ -1699,8 +3693,11 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             if let some defLoc := refInfo.definition? then childLocs := childLocs.push (defLoc, suffixLen)
             for u in refInfo.usages do childLocs := childLocs.push (u, suffixLen)
       | .fvar _ _ => pure ()
-    let source ← IO.FS.readFile entry.sourcePath
-    let hasQuotCandidate := !shadowedByLocal && source.contains '`' && (source.splitOn targetConst).length > 1
+    let source ← readFileCached entry.sourcePath
+    let hasQuotCandidate :=
+      !shadowedByLocal && source.contains '`' &&
+      ((source.splitOn targetConst).length > 1 ||
+        ((!isPrivateTarget || entryMod == targetModule) && (source.splitOn oldShort).length > 1))
     let hasKindCandidate := !shadowedByLocal && (source.splitOn "kind").length > 1 && (source.splitOn oldShort).length > 1
     let hasNsCandidate :=
       !shadowedByLocal &&
@@ -1723,6 +3720,13 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
             pure (rawPunned.fold (init := ({} : Std.HashSet (Nat × Nat))) fun acc rng => if constRanges.contains rng then acc.insert rng else acc)
         else pure {}
       let directEdits := collectEditsFromLocations entryEnv source fileMap directLocs oldShort newShort false punnedRanges isStructField
+      for u in directUsageLocs do
+        let (s, e) := locationToByteRange fileMap u
+        if s < e && e ≤ source.utf8ByteSize then
+          let slice := String.Pos.Raw.extract source ⟨s⟩ ⟨e⟩
+          let lastComp := (slice.splitOn ".").getLastD slice
+          if lastComp != oldShort && slice.front.isAlpha then
+            macroExpansionSites := macroExpansionSites.push (entry.sourcePath, u.startPosLine + 1)
       let childEdits :=
         if importsTarget then collectChildEditsFromLocations entryEnv source fileMap childLocs oldShort newShort
         else #[]
@@ -1731,7 +3735,8 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
         else collectNamespaceCommandEdits entryEnv source entry.sourcePath targetConst oldShort newShort
       let quotEdits ←
         if !hasQuotCandidate then pure #[]
-        else collectSyntaxQuotationEdits entryEnv source entry.sourcePath targetConst oldShort newShort
+        else collectSyntaxQuotationEdits entryEnv source entry.sourcePath targetConst oldShort newShort entryMod targetModule isPrivateTarget importsTarget batchGlobalRenames isStructField ileans (some entry.ilean)
+      totalQuotationEdits := totalQuotationEdits + quotEdits.size
       let kindEdits ←
         if !importsTarget || !hasKindCandidate then pure #[]
         else collectKindAttrEditsInSource entryEnv source entry.sourcePath targetConst oldShort newShort
@@ -1749,6 +3754,9 @@ def collectGlobalRenamePlans (ileans : Array LoadedModuleIlean)
   if let some (_, ctorConst) := ctorOpt then
     let ctorArgPlans ← collectNamedArgCallPlans ileans targetModule ctorConst oldShort newShort
     plans := plans ++ ctorArgPlans
+  if !macroExpansionSites.isEmpty && totalQuotationEdits == 0 then
+    if let some (firstPath, firstLine) := macroExpansionSites[0]? then
+      IO.eprintln s!"[name-tree] Note: {macroExpansionSites.size} macro/elaborator-expanded usage(s) of `{targetConst}` found (e.g. {firstPath}:{firstLine}) with 0 quotation edits; verify if generated by a macro."
   return plans
 
 /-- One `FVarId`-grouped local binder with its definition span and all semantic usage spans. -/
