@@ -101,7 +101,7 @@ printf 'MyLib.{Foo, Bar} {FooFull, BarFull}' | \
 - `--json` (`list`, `refs`): structured JSON output.
 - `--dry-run` (`rename`): preview every file and byte edit without modifying disk.
 - `--exclude <dir>` (`refs`, `rename`, repeatable): exclude a workspace directory from scanning.
-- `--allow-stale` (`refs`, `rename`): proceed even if a `.lean` file was edited after its `.ilean` was built.
+- `--allow-stale` (`refs` only): proceed even if a `.lean` file was edited after its `.ilean` was built (`rename` always requires fresh `.ilean`s).
 - `--batch <file|->` (`rename`): read `<target> <new_name>` pairs (comma- or newline-delimited) from a file or stdin.
 
 Exit codes: `0` success, `1` target not found / ambiguous / collision, `2` CLI usage error, `3` stale `.ilean` files detected.

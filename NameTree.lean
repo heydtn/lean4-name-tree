@@ -1432,9 +1432,9 @@ inductive CommandLineCommand where
   | listCmd (target : String) (jsonOutput : Bool)
   | refsCmd (target : String) (jsonOutput : Bool) (excludes : List String) (allowStale : Bool)
   | renameSingleCmd (target : String) (newName : String) (dryRun : Bool)
-      (excludes : List String) (allowStale : Bool)
+      (excludes : List String)
   | renameBatchCmd (batchSource : String) (dryRun : Bool)
-      (excludes : List String) (allowStale : Bool)
+      (excludes : List String)
   | undoCmd
 
 /-- Parse `list` arguments (`[--json] <target>` or legacy `[--json] <path> <selector>`). -/
@@ -1470,24 +1470,23 @@ def parseRefsArguments (arguments : List String) : Except String CommandLineComm
       else loop rest (positionals ++ [argument]) excludes jsonFlag allowStale
   loop arguments [] [] false false
 
-/-- Parse `rename` arguments (`[--dry-run] [--exclude <dir>...] [--allow-stale] (<target> <new_name> | --batch <file|->)`). -/
+/-- Parse `rename` arguments (`[--dry-run] [--exclude <dir>...] (<target> <new_name> | --batch <file|->)`). -/
 def parseRenameArguments (arguments : List String) : Except String CommandLineCommand :=
-  let rec loop (remaining positionals excludes : List String) (dryRun allowStale : Bool)
+  let rec loop (remaining positionals excludes : List String) (dryRun : Bool)
       (batch? : Option String) : Except String CommandLineCommand :=
     match remaining with
     | [] =>
       match batch?, positionals with
-      | some src, [] => .ok (.renameBatchCmd src dryRun excludes allowStale)
-      | none, [target, newName] => .ok (.renameSingleCmd target newName dryRun excludes allowStale)
-      | _, _ => .error "Expected: name-tree rename [--dry-run] [--exclude <dir>...] [--allow-stale] (<target> <new_name> | --batch <file|->)"
-    | "--dry-run" :: rest => loop rest positionals excludes true allowStale batch?
-    | "--allow-stale" :: rest => loop rest positionals excludes dryRun true batch?
-    | "--exclude" :: dir :: rest => loop rest positionals (excludes ++ [dir]) dryRun allowStale batch?
-    | "--batch" :: src :: rest => loop rest positionals excludes dryRun allowStale (some src)
+      | some src, [] => .ok (.renameBatchCmd src dryRun excludes)
+      | none, [target, newName] => .ok (.renameSingleCmd target newName dryRun excludes)
+      | _, _ => .error "Expected: name-tree rename [--dry-run] [--exclude <dir>...] (<target> <new_name> | --batch <file|->)"
+    | "--dry-run" :: rest => loop rest positionals excludes true batch?
+    | "--exclude" :: dir :: rest => loop rest positionals (excludes ++ [dir]) dryRun batch?
+    | "--batch" :: src :: rest => loop rest positionals excludes dryRun (some src)
     | argument :: rest =>
       if argument.startsWith "-" then .error s!"Unknown flag: `{argument}`"
-      else loop rest (positionals ++ [argument]) excludes dryRun allowStale batch?
-  loop arguments [] [] false false none
+      else loop rest (positionals ++ [argument]) excludes dryRun batch?
+  loop arguments [] [] false none
 
 /-- Parse top-level CLI arguments (`list`, `refs`, `rename`, or legacy `[--json] <target>`). -/
 def parseArguments : List String → Except String CommandLineCommand
@@ -1504,7 +1503,9 @@ def checkStaleIleans (workspace : WorkspaceIleans) (allowStale : Bool) : IO (Opt
     IO.eprintln "[name-tree] Error: Stale `.ilean` file(s) detected (source modified after last build):"
     for path in workspace.staleFiles do
       IO.eprintln s!"  {path}"
-    IO.eprintln "Run `nix develop -c lake build` first, or pass `--allow-stale`."
+    if allowStale then
+      return none
+    IO.eprintln "Run `nix develop -c lake build` first."
     return some 3
   return none
 
@@ -1816,9 +1817,9 @@ def executeUndoCommand : IO UInt32 := do
 /-- Execute `name-tree rename` for one or more `(target, newName)` pairs in a single atomic pass,
     checking intra-batch and cross-module workspace collisions before planning or writing edits. -/
 def executeRenamePairs (pairs : Array (String × String)) (dryRun : Bool)
-    (excludes : List String) (allowStale : Bool) : IO UInt32 := do
+    (excludes : List String) : IO UInt32 := do
   let ws ← loadWorkspaceIleans excludes
-  if let some code ← checkStaleIleans ws allowStale then return code
+  if let some code ← checkStaleIleans ws false then return code
   let mut resolvedPairs : Array (ResolvedTarget × String) := #[]
   let mut vacatedGlobals : Std.HashSet String := {}
   let mut vacatedLocalsByFile : Std.HashMap String (Array (Nat × Nat × Array (Nat × Nat) × String × String × LocalLineFilter)) := {}
@@ -1949,20 +1950,20 @@ unsafe def main (arguments : List String) : IO UInt32 := do
     IO.eprintln "Usage:"
     IO.eprintln "  name-tree list [--json] <target>"
     IO.eprintln "  name-tree refs [--json] [--exclude <dir>...] [--allow-stale] <target>"
-    IO.eprintln "  name-tree rename [--dry-run] [--exclude <dir>...] [--allow-stale] <target> <new_name>"
-    IO.eprintln "  name-tree rename [--dry-run] [--exclude <dir>...] [--allow-stale] --batch <file|->"
+    IO.eprintln "  name-tree rename [--dry-run] [--exclude <dir>...] <target> <new_name>"
+    IO.eprintln "  name-tree rename [--dry-run] [--exclude <dir>...] --batch <file|->"
     IO.eprintln "  name-tree undo"
     return 2
   | .ok .undoCmd => executeUndoCommand
   | .ok (.listCmd target jsonOutput) => executeListCommand target jsonOutput
   | .ok (.refsCmd target jsonOutput excludes allowStale) =>
     executeRefsCommand target jsonOutput excludes allowStale
-  | .ok (.renameSingleCmd target newName dryRun excludes allowStale) =>
-    executeRenamePairs #[(target, newName)] dryRun excludes allowStale
-  | .ok (.renameBatchCmd batchSource dryRun excludes allowStale) =>
+  | .ok (.renameSingleCmd target newName dryRun excludes) =>
+    executeRenamePairs #[(target, newName)] dryRun excludes
+  | .ok (.renameBatchCmd batchSource dryRun excludes) =>
     let rawText ←
       if batchSource == "-" then (← IO.getStdin).readToEnd
       else IO.FS.readFile batchSource
     match parseBatchRenameLines rawText with
     | .error msg => IO.eprintln s!"[name-tree] Error: {msg}"; return 2
-    | .ok pairs => executeRenamePairs pairs dryRun excludes allowStale
+    | .ok pairs => executeRenamePairs pairs dryRun excludes
