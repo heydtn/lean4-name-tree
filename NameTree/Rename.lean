@@ -934,12 +934,30 @@ private def extractAscribedTypeName? (env : Environment) (entryMod : String)
           args[1]?.bind (peel remaining)
         else none
       | _ => none
+  let rec stripLam (e : Expr) : Expr :=
+    match e with
+    | .lam _ _ b _ => stripLam b
+    | .mdata _ b => stripLam b
+    | .letE _ _ _ b _ => stripLam b
+    | other => other
+  let rec unfoldAbbrev (fuel : Nat) (n : Name) : Name :=
+    match fuel with
+    | 0 => n
+    | rem + 1 =>
+      match env.find? n with
+      | some (.defnInfo info) =>
+        if info.hints == .abbrev then
+          match (stripLam info.value).getAppFn with
+          | .const target _ => if target == n then n else unfoldAbbrev rem target
+          | _ => n
+        else n
+      | _ => n
   match peel 16 tyStx with
   | some (Syntax.ident (.original _ s _ e) _ _ _) =>
     let slice := String.Pos.Raw.extract source s e
     match resolveIdentInScope env entryMod stack opened slice with
-    | some (true, full, _) => some (Lean.mkPrivateNameCore entryMod.toName full.toName)
-    | some (false, full, _) => some full.toName
+    | some (true, full, _) => some (unfoldAbbrev 8 (Lean.mkPrivateNameCore entryMod.toName full.toName))
+    | some (false, full, _) => some (unfoldAbbrev 8 full.toName)
     | none => none
   | _ => none
 
